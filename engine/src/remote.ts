@@ -540,13 +540,17 @@ function sayTooLong(what: string, line: string): void {
 /**
  * Every line to pi² Remote is written here: a session's (`sessionLine`, which turns an answer too long into a refusal
  * first), the `remote` event (`toHelper`) and the answers to its own requests (`helperRequest`). One longer than it
- * takes is not written, so that no line of the engine's stops it.
+ * takes is not written, so that no line of the engine's stops it. Whether it was written is returned.
  */
-function write(current: Helper | null, message: string): void {
-	if (current === null || current.wire.destroyed) return;
+function write(current: Helper | null, message: string): boolean {
+	if (current === null || current.wire.destroyed) return false;
 	const line = message.endsWith("\n") ? message.slice(0, -1) : message;
-	if (overHelperLimit(line)) return sayTooLong("a line", line);
+	if (overHelperLimit(line)) {
+		sayTooLong("a line", line);
+		return false;
+	}
 	current.wire.write(message);
+	return true;
 }
 
 /**
@@ -565,10 +569,11 @@ export function sessionLine(id: string, out: string): string | null {
 	return answer === undefined ? null : `{"session":${JSON.stringify(id)},"message":{"id":${answer},"error":${JSON.stringify(ANSWER_NOT_SENT)}}}\n`;
 }
 
-/** A line for session `id`, as `forDevice` made it, to pi² Remote. */
-function toSession(id: string, out: string): void {
+/** A line for session `id`, as `forDevice` made it, to pi² Remote; whether it was written as made, not refused in its place. */
+function toSession(id: string, out: string): boolean {
 	const line = sessionLine(id, out);
-	if (line !== null) write(helper, line);
+	// sessionLine refuses only a line over pi² Remote's limit, and in one far shorter than it: the line as made is longer.
+	return line !== null && write(helper, line) && line.length > out.length;
 }
 
 /** A `remote` event, to pi² Remote alone. A `paired` is the one pairing that helper may take back (`remote.pairUnkept`). */
@@ -1009,27 +1014,39 @@ function deviceEvent(device: Device) {
 	};
 }
 
-/** A session's connection: each line the engine writes goes to pi² Remote, tagged with the session, as `forDevice` lets it. */
+/**
+ * A session's connection: each line the engine writes goes to pi² Remote, tagged with the session, as `forDevice` lets it.
+ * `write` says whether every line went to pi² Remote as made, in this session still open (`deviceLine`'s answer).
+ */
 function deviceWire(session: Session): Wire {
 	return {
 		get destroyed() {
 			return session.closed || helper === null || helper.wire.destroyed;
 		},
-		write(text: string) {
-			if (session.closed) return;
+		write(text: string): boolean {
+			if (session.closed) return false;
+			let handedOff = true;
 			for (const line of text.split("\n")) {
 				if (line === "") continue;
-				const out = forDevice(line, wakeView);
-				if (out === null) continue;
+				const made = { fit: true };
+				const out = forDevice(line, wakeView, made);
+				if (out === null) {
+					handedOff = false;
+					continue;
+				}
 				if (out.startsWith('{"event":"teams",')) {
 					if (session.teamsLine === out) continue;
 					const line = sessionLine(session.id, out);
 					const current = helper;
-					if (line === null || current === null || current.wire.destroyed) continue;
+					if (line === null || current === null || current.wire.destroyed) {
+						handedOff = false;
+						continue;
+					}
 					current.wire.write(line); // A false return is backpressure, not a refusal.
 					session.teamsLine = out;
-				} else toSession(session.id, out);
+				} else handedOff = toSession(session.id, out) && made.fit && handedOff;
 			}
+			return handedOff;
 		},
 		destroy() {
 			closeSession(session.id, "closed");
@@ -1514,9 +1531,10 @@ let droppedSaid = 0;
  * does not keep a whole list from the phone. Anything that still goes wrong drops the line, but an answer, which is
  * answered with an error, so that no request goes unanswered: a line is
  * never sent unmasked, and never throws into what wrote it. The limits, branches and recovery views leave open side chats out.
- * The answers whose picture bytes go unmasked are put together by `deviceRequest` (PICTURE_ANSWERS).
+ * The answers whose picture bytes go unmasked are put together by `deviceRequest` (PICTURE_ANSWERS). `made.fit` is set
+ * false when the line returned is that refusal, not the line made fit.
  */
-export function forDevice(line: string, view?: WakeViews): string | null {
+export function forDevice(line: string, view?: WakeViews, made?: { fit: boolean }): string | null {
 	try {
 		const message: unknown = JSON.parse(line);
 		if (typeof message !== "object" || message === null || Array.isArray(message)) return null;
@@ -1547,6 +1565,7 @@ export function forDevice(line: string, view?: WakeViews): string | null {
 		}
 		return JSON.stringify(maskValue(fields));
 	} catch (error) {
+		if (made !== undefined) made.fit = false;
 		const now = Date.now();
 		if (now - droppedSaid > 60_000) {
 			droppedSaid = now;
@@ -1786,12 +1805,16 @@ export async function deviceLine(id: string, message: unknown): Promise<void> {
 	// object is refused before anything else is done with the line, answered with none, and logged nowhere (#997).
 	const idTaken = deviceId(request.id);
 	const answeredId = idTaken ? (request.id ?? null) : null;
-	const reply = (body: Record<string, unknown>, picture?: string) => {
-		if (session !== undefined && picture === undefined) send(session.client, { id: answeredId, ...body });
-		else if (session?.closed !== true) {
-			const out = forDevice(JSON.stringify({ id: answeredId, ...body }));
-			if (out !== null) toSession(id, picture === undefined ? out : withPicture(out, picture));
-		}
+	// Whether the answer went to pi² Remote as made, in this session still open: what `projects.folders` offers by (#1254).
+	const reply = (body: Record<string, unknown>, picture?: string): boolean => {
+		const message = { id: answeredId, ...body };
+		// As `send` writes it, with the session's connection's word on what became of it.
+		if (session !== undefined && picture === undefined) return !session.client.socket.destroyed && session.client.socket.write(`${JSON.stringify(message)}\n`) === true;
+		if (session?.closed === true) return false;
+		const made = { fit: true };
+		const out = forDevice(JSON.stringify(message), undefined, made);
+		const written = out !== null && toSession(id, picture === undefined ? out : withPicture(out, picture));
+		return written && made.fit && session !== undefined;
 	};
 	if (!idTaken) {
 		reply({ error: NOT_AN_ID });
@@ -2123,12 +2146,14 @@ function deviceStart(device: string, widens: boolean) {
  * the request as done. What throws here before the answer (a fault of the engine's) is the caller's to catch, with
  * `DEVICE_LINE_FAILED`'s words.
  */
-async function deviceRequest(deviceId: string, path: DevicePath, client: Client, method: string, params: Params, reply: (body: Record<string, unknown>, picture?: string) => void, transport: Helper | null): Promise<"done" | "failed" | "refused"> {
+async function deviceRequest(deviceId: string, path: DevicePath, client: Client, method: string, params: Params, reply: (body: Record<string, unknown>, picture?: string) => boolean | void, transport: Helper | null): Promise<"done" | "failed" | "refused"> {
 	// One answer per request id (#905): once the reply has gone out, a fault in a step after it sends nothing more.
 	let answered = false;
-	const answerOnce = (body: Record<string, unknown>, picture?: string) => {
-		reply(body, picture);
+	// Whether the answer went to the device's open session as made (`deviceLine`'s reply); the mailbox's never does.
+	const answerOnce = (body: Record<string, unknown>, picture?: string): boolean => {
+		const handedOff = reply(body, picture);
 		answered = true;
+		return handedOff === true;
 	};
 	// A typed text over 1 MB first (#924), and any other text over its bound (#940), measured in place: nothing below
 	// reads or copies it before it is refused.
@@ -2364,10 +2389,14 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		if (logged || widens) await writeLog("done");
 		// The rest of the answer is masked as any is; only the bytes the picture check took are left as they are.
 		const picture = PICTURE_ANSWERS.has(method) ? pictureAnswer(result) : undefined;
-		if (picture === undefined) answerOnce({ result });
-		else answerOnce({ result: { mimeType: picture.mimeType } }, picture.data);
+		const handedOff = picture === undefined ? answerOnce({ result }) : answerOnce({ result: { mimeType: picture.mimeType } }, picture.data);
 		// The folders offered, as this device was sent them, masked (#1464): what its next choice of one is checked against.
-		if (method === "projects.folders") offeredToDevice(deviceId, foldersSent(result));
+		// Only an answer that went to pi² Remote as made, in the session still open (#1254): one never written, refused in its
+		// place, or after the session ended or the device was revoked offers nothing, and leaves the offer sent before.
+		// Handed to pi² Remote is not delivered to the phone, which the engine cannot know. And only while the device still
+		// holds, asked here with nothing awaited since the answer was handed off: a device suspended (or remote access turned
+		// off) while the answer was made is offered nothing, even in the moment before its sessions are closed.
+		if (method === "projects.folders" && handedOff && deviceHolds(deviceId) === null) offeredToDevice(deviceId, foldersSent(result));
 		// A fault in a step after the answer, for a test (#905): `PI2_DEVICE_FAULT_AFTER`'s method, asked with the id
 		// "after-answer", throws here so that engine/test/devices.ts meets the one-answer-per-id rule. A development
 		// engine only; a release one ignores it.

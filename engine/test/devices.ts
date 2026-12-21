@@ -14,7 +14,7 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, generateKeyPairSync, type KeyObject, randomBytes, randomUUID, sign } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer, type Socket } from "node:net";
 import { homedir, tmpdir, totalmem } from "node:os";
@@ -68,7 +68,7 @@ function png(width: number, height: number, body = true): Buffer {
 	parts.push(chunk("IEND", Buffer.alloc(0)));
 	return Buffer.concat(parts);
 }
-import { forgetOfferedTo, offeredToDevice } from "../src/answers.ts";
+import { folderOfferedTo, forgetOfferedTo, offeredToDevice } from "../src/answers.ts";
 import { SETTINGS_ONLY_IN_THE_APP } from "../src/answers.ts";
 import { deviceRequestsListed, MAX_OTHER_FROM_A_DEVICE } from "../src/answers.ts";
 import { DELETED_TO_A_DEVICE, NO_SVG_TO_A_DEVICE, NOT_PRESENTED, pictureSize, tooLargeForAPhone } from "../src/presented.ts";
@@ -1759,7 +1759,10 @@ async function failedSubmissionLookups(fixture: FailedLookupFixture): Promise<vo
 	await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push(recordOf(live)), context);
 	await wire();
 	const legacyDoorMethods = ["conversation.image", "conversation.older", "submission.get", "withdraw", "presented.list", "presented.picture", "files.preview", "conversations.shown"];
-	const liveHandlers = { "inbox.decide": ranHandler("inbox.decide"), abort: ranHandler("abort"), withdraw: ranHandler("withdraw"), "worktree.create": ranHandler("worktree.create"), "worktree.remove": ranHandler("worktree.remove"), "worktree.suggest": ranHandler("worktree.suggest") };
+	// No pi² Remote is connected here, so no answer in this session reaches one: the folders answered are never sent.
+	const unsentFolder = "/synthetic/pi2-offered/unsent";
+	const liveHandlers = { "inbox.decide": ranHandler("inbox.decide"), abort: ranHandler("abort"), withdraw: ranHandler("withdraw"), "worktree.create": ranHandler("worktree.create"), "worktree.remove": ranHandler("worktree.remove"), "worktree.suggest": ranHandler("worktree.suggest"),
+		"projects.folders": async () => ({ folders: [{ path: unsentFolder }] }) };
 	Object.assign(liveHandlers, Object.fromEntries(legacyDoorMethods.map((method) => [method, ranHandler(method)])));
 	wireRemote({ log: () => {}, bundle: null, handlers: liveHandlers, greet: () => {}, drop: (client) => { liveClients.delete(client); }, approvalSwitch: () => null, approvalHidden: () => false });
 	const binding = randomBytes(32);
@@ -1775,6 +1778,10 @@ async function failedSubmissionLookups(fixture: FailedLookupFixture): Promise<vo
 			assert.deepEqual(ran, []);
 		});
 	}
+	await checkSideChat("a projects.folders answer no pi² Remote took offers the phone nothing (#1254)", async () => {
+		await deviceLine(liveSession, { id: "unsent", method: "projects.folders", params: {} });
+		assert.equal(folderOfferedTo(live.id, unsentFolder), false);
+	});
 	ran.length = 0;
 	// The lookup uses its own in-memory harness so revocation can commit while the read waits.
 	const storage = new MemoryStorage();
@@ -5114,6 +5121,129 @@ async function failedPushSettings(fixture: FailedPushFixture, failures: string[]
 	}
 }
 
+// #1254 (#1506's read, item 2): the folders `projects.folders` answered a phone are what it may name back only once that
+// answer went to pi² Remote, as made, in the session it asked in, still open, the device still holding. Through real live
+// sessions of #1496's fixture below and its pi² Remote, with a stand-in handler held while the session ends, the device
+// is revoked or suspended, or the answer cannot be made fit to send: none of those offers anything, and the offer the
+// phone was sent before is kept unless the device was revoked. A function of its own, called from that fixture, for #1638.
+type FoldersOfferedFixture = {
+	/** Pairs a new phone and attaches it live, on the relay path, through the fixture's pi² Remote. */
+	pair: (name: string) => Promise<{ device: string; session: string }>;
+	/** A request in that session, and its answer as pi² Remote carries it. */
+	ask: (session: string, method: string, params?: Record<string, unknown>) => Promise<any>;
+	/** Every line pi² Remote was given for the session. */
+	sent: (session: string) => any[];
+	endSession: (session: string) => Promise<unknown>;
+	revoke: (device: string) => Promise<unknown>;
+	/** Attaches of the device's own, with a presence signature neither of its keys made: each refused and counted, five suspend it. */
+	refuseAttaches: (device: string, times: number) => Promise<unknown>;
+	/** What the stand-in handler of projects.folders answers. */
+	serve: (handler: () => Promise<unknown>) => void;
+};
+async function foldersOfferedOnHandOff(fixture: FoldersOfferedFixture, failures: string[]): Promise<void> {
+	const { pair, ask, sent, endSession, revoke, refuseAttaches, serve } = fixture;
+	const root = "/synthetic/pi2-offered";
+	const kept = `${root}/kept`;
+	const later = `${root}/later`;
+	const keyShaped = `${root}/sk-ant-api03-aKeyShapedFolderName0123456789abcdefgh`;
+	assert.notEqual(maskKeys(keyShaped), keyShaped, "the fixture's folder is one a mask changes");
+	const folders = (...paths: string[]) => ({ folders: paths.map((path) => ({ path, name: path.split("/").at(-1) })) });
+	const offered = (device: string) => [kept, later, keyShaped, maskKeys(keyShaped)].filter((path) => folderOfferedTo(device, path));
+	// A phone sent `kept` in an answer it was given: what each case starts from.
+	const offeredKept = async (name: string) => {
+		const phone = await pair(name);
+		serve(async () => folders(kept));
+		assert.deepEqual((await ask(phone.session, "projects.folders")).result, folders(kept));
+		assert.deepEqual(offered(phone.device), [kept], "offered what it was sent");
+		return phone;
+	};
+	// The handler held until `meanwhile` is done, then answering `later`; straight to `deviceLine`, whose answer may never go.
+	const heldWhile = async (session: string, id: string, meanwhile: () => Promise<unknown>) => {
+		let release!: () => void;
+		const gate = new Promise<void>((done) => { release = done; });
+		let reached = false;
+		serve(async () => {
+			reached = true;
+			await gate;
+			return folders(later);
+		});
+		const request = deviceLine(session, { id, method: "projects.folders", params: {} });
+		try {
+			await until("the folders' handler waits", () => reached);
+			await meanwhile();
+		} finally {
+			release();
+			await request;
+		}
+		return sent(session).filter((message) => message.id === id);
+	};
+	await checkDeviceCase(failures, "a projects.folders answer handed to pi² Remote in the open session is what the phone may name back, masked as it was sent it", async () => {
+		const phone = await offeredKept("Offered folders iPhone");
+		serve(async () => folders(kept, keyShaped));
+		const answer = await ask(phone.session, "projects.folders");
+		assert.deepEqual(answer.result.folders.map((folder: any) => folder.path), [kept, maskKeys(keyShaped)], "masked on its way");
+		assert.deepEqual(offered(phone.device), [kept, maskKeys(keyShaped)]);
+	});
+	await checkDeviceCase(failures, "a projects.folders answer whose session ended while it was made is not sent, offers nothing, and leaves the offer the phone was sent before", async () => {
+		const phone = await offeredKept("Ended session iPhone");
+		const answers = await heldWhile(phone.session, "ended meanwhile", () => endSession(phone.session));
+		assert.deepEqual({ answers, offered: offered(phone.device) }, { answers: [], offered: [kept] });
+	});
+	await checkDeviceCase(failures, "a projects.folders answer whose device was revoked while it was made is not sent, and offers the revoked device nothing again", async () => {
+		const phone = await offeredKept("Revoked meanwhile iPhone");
+		const answers = await heldWhile(phone.session, "revoked meanwhile", () => revoke(phone.device));
+		assert.deepEqual({ answers, offered: offered(phone.device) }, { answers: [], offered: [] });
+	});
+	await checkDeviceCase(failures, "a projects.folders answer handed to pi² Remote while its device is suspended, before its session is closed, offers nothing, and leaves the offer the phone was sent before", async () => {
+		const phone = await offeredKept("Suspended meanwhile iPhone");
+		// The moment inside a suspension between the record suspended and its sessions closed: held open here, so that the
+		// session still takes the answer and only the device's standing can refuse the offer.
+		const record = devicesState().devices.find((one) => one.id === phone.device)!;
+		const id = "suspended meanwhile";
+		try {
+			await heldWhile(phone.session, id, async () => { record.suspendedAt = Date.now(); });
+		} finally {
+			record.suspendedAt = null;
+		}
+		const offeredThen = offered(phone.device);
+		// Handed off as the request ended; the stand-in pi² Remote reads it from its socket a moment later.
+		const answer = await until("the answer reached pi² Remote", () => sent(phone.session).find((message) => message.id === id));
+		assert.deepEqual({ answer: answer.result, offered: offeredThen }, { answer: folders(later), offered: [kept] }, "handed off, not offered");
+	});
+	await checkDeviceCase(failures, "a projects.folders answer whose device had four attaches refused while it was made, and still holds, is sent and offered", async () => {
+		const phone = await offeredKept("Four refusals iPhone");
+		const id = "four refused meanwhile";
+		await heldWhile(phone.session, id, () => refuseAttaches(phone.device, 4));
+		const suspended = devicesState().devices.find((one) => one.id === phone.device)!.suspendedAt !== null;
+		const offeredThen = offered(phone.device);
+		const answer = await until("the answer reached pi² Remote", () => sent(phone.session).find((message) => message.id === id));
+		assert.deepEqual({ suspended, answer: answer.result, offered: offeredThen }, { suspended: false, answer: folders(later), offered: [later] });
+	});
+	await checkDeviceCase(failures, "a projects.folders answer whose device five refused attaches suspended while it was made is not sent, and leaves the offer the phone was sent before", async () => {
+		const phone = await offeredKept("Suspended by refusals iPhone");
+		const answers = await heldWhile(phone.session, "five refused meanwhile", () => refuseAttaches(phone.device, 5));
+		const suspended = devicesState().devices.find((one) => one.id === phone.device)!.suspendedAt !== null;
+		assert.deepEqual({ suspended, answers, offered: offered(phone.device) }, { suspended: true, answers: [], offered: [kept] });
+	});
+	await checkDeviceCase(failures, "a projects.folders answer that could not be made fit to send is refused in its place, offers nothing, and leaves the offer the phone was sent before", async () => {
+		const phone = await offeredKept("Unfit answer iPhone");
+		// An approval deeper than APPROVAL_DEPTH, under test, makes the answer unfit for a phone (`forDevice`).
+		let sunk: unknown = { id: "z", kind: "approval", arguments: { command: "ls" } };
+		for (let level = 0; level < APPROVAL_DEPTH; level++) sunk = { down: sunk };
+		serve(async () => ({ ...folders(later), sunk }));
+		const was = process.env.PI2_APPROVAL_DEPTH_THROWS;
+		process.env.PI2_APPROVAL_DEPTH_THROWS = "1";
+		let answer: any;
+		try {
+			answer = await ask(phone.session, "projects.folders");
+		} finally {
+			if (was === undefined) delete process.env.PI2_APPROVAL_DEPTH_THROWS;
+			else process.env.PI2_APPROVAL_DEPTH_THROWS = was;
+		}
+		assert.deepEqual({ answer, offered: offered(phone.device) }, { answer: { id: answer.id, error: ANSWER_NOT_SENT }, offered: [kept] });
+	});
+}
+
 // #1496: the request's SQLite commit fails, not the nonce or log commit. Durable latches a failed store, so the
 // stand-in handlers write to a second real SQLite store and leave the devices' harness able to write and read the log.
 const storageRefusalFailures: string[] = [];
@@ -5183,6 +5313,7 @@ const storageRefusalFailures: string[] = [];
 	let pushHandlers: FeatureParts["handlers"];
 	const pushRequest = (method: string) => (params: Record<string, unknown>, client: Client) =>
 		(pushHandlers?.[method] ?? (async () => assert.fail(`no ${method} is served yet`)))(params, client);
+	let foldersRead: () => Promise<unknown> = async () => assert.fail("no phone asks for the folders here yet");
 	const starts: string[] = [];
 	const lookedUp: string[] = [];
 	const latch = () => {
@@ -5231,6 +5362,7 @@ const storageRefusalFailures: string[] = [];
 			"devices.self": (params, client) => selfRead?.() ?? deviceRequests["devices.self"]!(params, client),
 			"pushes.set": pushRequest("pushes.set"),
 			"pushes.follow": pushRequest("pushes.follow"),
+			"projects.folders": () => foldersRead(),
 			"submission.get": async () => { lookedUp.push("submission.get"); return {}; },
 			withdraw: async () => { lookedUp.push("withdraw"); return {}; },
 			abort: async (params) => {
@@ -5307,16 +5439,18 @@ const storageRefusalFailures: string[] = [];
 		}, storageRefusalFailures);
 		// #1254's submission lookups, each from a phone of its own, removed after.
 		const lookupPhones: string[] = [];
+		const livePhones = new Map<string, Phone>();
 		const pairLive = async (name: string) => {
 			const device = new Phone(name);
 			device.id = `dev_${b64url(randomBytes(16))}`;
 			lookupPhones.push(device.id);
+			livePhones.set(device.id, device);
 			await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push({ id: device.id, ...device.description(), pendingPresenceKey: null, attestKeyId: device.keyId, suspendedAt: null, pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null }), context);
 			await wire();
 			const challenge = (await remote.call("remote.attachBegin")).result.challenge;
 			const bound = randomBytes(32);
 			const { session } = (await remote.call("remote.attach", { attach: device.attach({ pairing, challenge, binding: bound }), binding: b64url(bound), path: "relay" })).result;
-			return { device: device.id, session };
+			return { device: device.id, session: session as string };
 		};
 		const macRows = async (device: string) => {
 			await flushDeviceLog();
@@ -5335,6 +5469,22 @@ const storageRefusalFailures: string[] = [];
 			folder, engineLog: path, log, pair: pairLive, rows: macRows,
 			ask: (session, method, params) => remote.inSession(session, method, params),
 			serve: (handlers) => { pushHandlers = handlers; },
+		}, storageRefusalFailures);
+		await foldersOfferedOnHandOff({
+			pair: pairLive,
+			ask: (session, method, params) => remote.inSession(session, method, params),
+			sent: (session) => remote.sessionLines.get(session) ?? [],
+			endSession: (session) => remote.call("remote.sessionEnd", { session }),
+			revoke: (device) => deviceRequests["devices.revoke"]!({ device }, mac),
+			refuseAttaches: async (device, times) => {
+				const phone = livePhones.get(device)!;
+				for (let i = 0; i < times; i++) {
+					const binding = randomBytes(32);
+					const attach = phone.attach({ pairing, challenge: attachChallenge().challenge, binding }, { presence: p256().privateKey });
+					await assert.rejects(checkAttach({ attach, binding: b64url(binding), path: "relay" }), /presence signature/);
+				}
+			},
+			serve: (handler) => { foldersRead = handler; },
 		}, storageRefusalFailures);
 		await harness.commit(async (tx) => {
 			const doc = await tx.doc(Devices);
@@ -8830,6 +8980,197 @@ try {
 	assert.doesNotMatch(JSON.stringify(savesLogged), /sk-ant-api03/);
 	assert.ok(!JSON.stringify(savesLogged).includes(work), "never a folder's path, only its last name");
 	step("from a phone: a folder an agent may read removed, or added only from those the Mac offers, checked again at the commit; any other refused in one sentence whether it is there or not; logged by the folder's name; a phone's duplicate keeps them; a project agent made with one offered");
+
+	// #1254, the whole way: the live engine's projects.folders (folders.ts), carried to the phone by pi² Remote and kept
+	// as its offer (remote.ts, `foldersSent`), then given back to projects.create and to an agent's read folders, each
+	// checked again in its commit (`offeredIn`). A conversation pi² made a worktree for lends no folder whatever its path
+	// says: here one set through another name for the worktrees' folder, then a link out on its branch, which no check of
+	// the path tells from a folder outside pi²'s. That folder is offered once something else lends it, and so is another
+	// source's. A folder the phone was sent while a conversation lent it is not taken once that conversation has a
+	// worktree record, though it works in the same folder and the phone still holds the offer. And a fork of the managed
+	// conversation, which takes its folder but has no worktree record of its own, lends nothing through the worktrees on
+	// its way, while a fork of a conversation in an ordinary folder lends that one by itself. All in this test's own
+	// temporary folders, with the Mac's own requests.
+	// A function of its own: grown by it, the file's top-level body hits a V8 code-size crash (Maglev, arm64, #1638).
+	await (async () => {
+		const managedRoot = realpathSync(mkdtempSync(join(work, "managed-offer-")));
+		const [linkedOut, lentElsewhere, checkout, laterManaged, forkSafe] = ["linked-out", "lent-elsewhere", "checkout", "later-managed", "fork-safe"].map((name) => join(managedRoot, name));
+		for (const folder of [linkedOut, lentElsewhere, checkout, laterManaged, forkSafe]) mkdirSync(folder);
+		const gitIn = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false", ...args], { cwd, stdio: "pipe" });
+		gitIn(checkout, "init", "-q", "-b", "main");
+		symlinkSync(linkedOut, join(checkout, "linked"));
+		gitIn(checkout, "add", "linked");
+		gitIn(checkout, "commit", "-q", "-m", "a link out on its branch");
+		gitIn(laterManaged, "init", "-q", "-b", "main");
+		gitIn(laterManaged, "commit", "-q", "--allow-empty", "-m", "first");
+		const demoIn = async (cwd: string) => {
+			const { id } = await app.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
+			await app.call("conversation.configure", { id, cwd });
+			return id as number;
+		};
+		const lend = async (name: string, cwd: string | null) => {
+			const id = agentNamed(name)?.id;
+			await app.call("agents.save", { agent: { ...(id === undefined ? {} : { id }), name, cwd } });
+			await app.until(`${name} on the Mac`, () => agentNamed(name)?.cwd === cwd);
+		};
+		const sentNow = async () => new Set((await ask("projects.folders")).result.folders.map((folder: any) => folder.path as string));
+		const createFrom = async (folder: string) => (await ask("projects.create", { folder, name: `Managed offer ${folder.split("/").at(-1)}` })).error ?? "made";
+		// The managed conversation, its folder set on the Mac through another name for the worktrees' folder.
+		const managed = await demoIn(checkout);
+		const made = await app.call("worktree.create", { id: managed });
+		const worktrees = join(home, "worktrees");
+		assert.ok(made.path.startsWith(`${worktrees}/`), made.path);
+		const alias = join(managedRoot, "another-name-for-worktrees");
+		symlinkSync(worktrees, alias);
+		const viaAlias = join(alias, made.path.slice(worktrees.length + 1), "linked");
+		assert.equal(realpathSync(viaAlias), linkedOut, "the fixture's path leads out of pi²'s folders");
+		await app.call("conversation.configure", { id: managed, cwd: viaAlias });
+		await lend("Elsewhere lender", lentElsewhere);
+		const lateId = await demoIn(laterManaged);
+		const first = await sentNow();
+		const offeredFirst = [first.has(linkedOut), first.has(viaAlias), first.has(lentElsewhere), first.has(laterManaged)];
+		const freshRedeemed = [await createFrom(linkedOut), (await phoneSave([originalFolder, linkedOut], "Must not be written: managed"))[0]];
+		const otherSource = await phoneSave([originalFolder, lentElsewhere], "Another source's folder");
+		// The same folder, lent by an agent: offered, the managed conversation notwithstanding.
+		await lend("Link target lender", linkedOut);
+		const lentOnce = (await sentNow()).has(linkedOut);
+		await lend("Link target lender", null);
+		const goneWithLender = (await sentNow()).has(linkedOut);
+		// Offered while an unmanaged conversation lent it; then, with the phone's offer as it was, the conversation is given a
+		// worktree and set back to work in the same folder.
+		assert.ok((await sentNow()).has(laterManaged), "the phone holds the offer");
+		await app.call("worktree.create", { id: lateId });
+		await app.call("conversation.configure", { id: lateId, cwd: laterManaged });
+		const obsolete = [await createFrom(laterManaged), (await phoneSave([originalFolder, laterManaged], "Must not be written: managed later"))[0]];
+		const offeredAfter = (await sentNow()).has(laterManaged);
+		const stillLent = (await sentNow()).has(lentElsewhere);
+		// Forks, each at an answer of the demo model: a fork copies its source's folder, by the path as set, and pi² makes no
+		// worktree record for it.
+		const forkAt = async (id: number) => {
+			await app.call("conversation.open", { id });
+			await app.call("submit", { id, text: "Something to fork at" });
+			const entryId = await app.until(`an answer in ${id} to fork at`, () => {
+				const conversation = app.conversations.get(id);
+				return conversation?.state?.busy === false ? conversation.items.findLast((item: any) => item.kind === "assistant")?.id : undefined;
+			});
+			const { id: fork } = await app.call("conversation.fork", { id, entryId });
+			await app.call("conversation.open", { id: fork });
+			return [fork as number, await app.until(`fork ${fork}'s folder`, () => app.conversations.get(fork)?.state?.agent?.cwd)] as const;
+		};
+		// An ordinary folder: its source then works in none, so only the fork lends it.
+		const plainSource = await demoIn(forkSafe);
+		const [plainFork, plainForkFolder] = await forkAt(plainSource);
+		await app.call("conversation.configure", { id: plainSource, cwd: null });
+		const [managedFork, managedForkFolder] = await forkAt(managed);
+		const forked = await sentNow();
+		const forkOffered = [forked.has(forkSafe), forked.has(linkedOut), forked.has(viaAlias), forked.has(lentElsewhere)];
+		const forkRedeemed = [await createFrom(linkedOut), (await phoneSave([originalFolder, linkedOut], "Must not be written: a fork"))[0]];
+		const plainForkTaken = await phoneSave([originalFolder, forkSafe], "A plain fork's folder");
+		const madeProjects = (app.events.projects?.projects ?? []).filter((project: any) => typeof project.name === "string" && project.name.startsWith("Managed offer")).map((project: any) => project.name);
+		assert.deepEqual({ offeredFirst, freshRedeemed, otherSource, lentOnce, goneWithLender, obsolete, offeredAfter, stillLent, forks: [plainForkFolder, managedForkFolder, managedFork !== managed], forkOffered, forkRedeemed, plainForkTaken, madeProjects }, {
+			offeredFirst: [false, false, true, true],
+			freshRedeemed: [ONLY_ON_THE_MAC, READ_FOLDER_NOT_OFFERED],
+			otherSource: ["saved", [originalFolder, lentElsewhere], "Another source's folder"],
+			lentOnce: true,
+			goneWithLender: false,
+			obsolete: [NOT_OFFERED, READ_FOLDER_NOT_OFFERED],
+			offeredAfter: false,
+			stillLent: true,
+			forks: [forkSafe, viaAlias, true],
+			forkOffered: [true, false, false, true],
+			forkRedeemed: [ONLY_ON_THE_MAC, READ_FOLDER_NOT_OFFERED],
+			plainForkTaken: ["saved", [originalFolder, forkSafe], "A plain fork's folder"],
+			madeProjects: [],
+		});
+		// Put away what this made, so that the engine carries none of it into the measures below: the worktrees, the
+		// conversations the app opened, and each conversation.
+		for (const id of [managed, lateId]) await app.call("worktree.remove", { id, force: true, deleteBranch: true });
+		for (const id of [plainSource, plainFork, managed, managedFork]) await app.call("conversation.close", { id });
+		for (const id of [managed, lateId, plainSource, plainFork, managedFork]) await app.call("conversation.archive", { id });
+		await lend("Elsewhere lender", null);
+		await setFolders([originalFolder]);
+		step("from a phone, the whole way: a conversation pi² made a worktree for lends no folder, through another name for the worktrees' folder and a link out too, nor does a fork of it, while another source's folder and a plain fork's are offered and taken; a folder sent while an unmanaged conversation lent it is refused to projects.create and an agent's read folders once that conversation has a worktree record");
+	})();
+
+	// #1254, a stale offer: a folder the phone was sent, lent by an agent by an ordinary way, whose way comes to pass
+	// through pi²'s data folder after the offer, though it ends at the same real path and the agent's folder reads as it
+	// did. First by a link into the data folder, then, where macOS gives one, by another absolute name of it that realpath
+	// keeps as given (`/System/Volumes/Data/…`; not `/.nofollow/…`, under which the link out is not followed), which only
+	// its identity on the disk tells (#1733). The
+	// phone still holds the offer: projects.create is refused by its handler, against the kept answer judged again
+	// (`stillThere`), and an agent's read folders by the commit's own check (`offeredIn`). By its ordinary way the same
+	// folder is offered and taken. All in this test's own temporary folders, the data folder's included, removed after.
+	await (async () => {
+		const root = realpathSync(mkdtempSync(join(work, "stale-offer-")));
+		const [target, plain, door] = ["target", "plain", "door"].map((name) => join(root, name));
+		for (const folder of [target, plain]) mkdirSync(folder);
+		symlinkSync(target, join(plain, "out"));
+		symlinkSync(plain, door);
+		// In the data folder, a link out to the same folder: a way through it ends where the ordinary one does.
+		const inData = mkdtempSync(join(home, "stale-offer-fixture-"));
+		symlinkSync(target, join(inData, "out"));
+		const sameFolder = (alias: string, path: string) => {
+			try {
+				const [a, b] = [statSync(alias, { bigint: true }), statSync(path, { bigint: true })];
+				return a.dev === b.dev && a.ino === b.ino && realpathSync.native(alias) !== realpathSync.native(path);
+			} catch {
+				return false;
+			}
+		};
+		const byIdentity = [`/System/Volumes/Data${inData}`].filter((alias) => sameFolder(alias, inData));
+		if (byIdentity.length === 0) console.log("    no other absolute name for the data folder on this machine: the stale offer by identity is not tried");
+		const lenderName = "Stale offer lender";
+		// Each save of the lender, its folder's text unchanged, is a new use of it, so the next offer is worked out anew and
+		// not the kept answer that judged the folder's way while it passed through the data folder.
+		let saves = 0;
+		const lend = async (cwd: string | null) => {
+			const description = `Stale offer save ${++saves}`;
+			const id = agentNamed(lenderName)?.id;
+			await app.call("agents.save", { agent: { ...(id === undefined ? {} : { id }), name: lenderName, cwd, description } });
+			await app.until(`${lenderName} saved`, () => agentNamed(lenderName)?.description === description && agentNamed(lenderName)?.cwd === cwd);
+		};
+		await lend(join(door, "out"));
+		const sentNow = async () => new Set((await ask("projects.folders")).result.folders.map((folder: any) => folder.path as string));
+		const createFrom = async (folder: string) => (await ask("projects.create", { folder, name: `Stale offer ${folder.split("/").at(-1)}` })).error ?? "made";
+		const pointDoor = (to: string) => {
+			rmSync(door);
+			symlinkSync(to, door);
+		};
+		const first = await sentNow();
+		const offeredFirst = [first.has(target), first.has(join(door, "out"))];
+		const ordinaryTaken = await phoneSave([originalFolder, target], "A folder by an ordinary way");
+		await setFolders([originalFolder]);
+		const stale: Record<string, unknown> = {};
+		const ways: [string, string][] = [["a link into the data folder", inData], ...byIdentity.map((alias): [string, string] => [`the data folder as ${alias.slice(0, alias.length - inData.length)}`, alias])];
+		for (const [what, to] of ways) {
+			pointDoor(plain);
+			await lend(join(door, "out"));
+			const offered = (await sentNow()).has(target);
+			pointDoor(to);
+			const sameEnd = realpathSync(join(door, "out")) === target;
+			const refused = [await createFrom(target), (await phoneSave([originalFolder, target], `Must not be written: ${what}`))[0]];
+			const offeredAfter = (await sentNow()).has(target);
+			stale[what] = { offered, sameEnd, refused, offeredAfter };
+		}
+		pointDoor(plain);
+		await lend(join(door, "out"));
+		const offeredAgain = (await sentNow()).has(target);
+		const madeProjects = (app.events.projects?.projects ?? []).filter((project: any) => typeof project.name === "string" && project.name.startsWith("Stale offer")).map((project: any) => project.name);
+		const expectedStale = { offered: true, sameEnd: true, refused: [NOT_OFFERED, READ_FOLDER_NOT_OFFERED], offeredAfter: false };
+		assert.deepEqual({ offeredFirst, ordinaryTaken, stale, offeredAgain, madeProjects, folders: forge().readFolders }, {
+			offeredFirst: [true, false],
+			ordinaryTaken: ["saved", [originalFolder, target], "A folder by an ordinary way"],
+			stale: Object.fromEntries(Object.keys(stale).map((what) => [what, expectedStale])),
+			offeredAgain: true,
+			madeProjects: [],
+			folders: [originalFolder],
+		});
+		assert.equal(Object.keys(stale).length, 1 + byIdentity.length);
+		// Put away what this made: the lender's folder, and the data folder's fixture (its link only, not what it leads to).
+		await lend(null);
+		rmSync(inData, { recursive: true });
+		step(`from a phone, a stale offer: a folder sent by an ordinary way, offered and taken so, is refused to projects.create and an agent's read folders once its way passes through the data folder, by a link${byIdentity.length === 0 ? "" : " and by another absolute name only its identity tells"}, though it ends where it did`);
+	})();
 
 	const folderTarget = madeWithoutFolder.result.id;
 	const targetName = "Phone no folder fixture";
