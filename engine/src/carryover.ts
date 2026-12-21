@@ -54,7 +54,7 @@ import { Schedules } from "./schedules.ts";
 import { BY_CARRY_OVER, settingsChanged, settingsLine } from "./settingslog.ts";
 import { type AgentProfile, Agents, Library, type Meta } from "./state.ts";
 import { ignoredTestSwitches, testSwitch } from "./testswitches.ts";
-import { copyAgentValues } from "./variables.ts";
+import { bindCopySource, copyAgentValues, forgetCopySources } from "./variables.ts";
 import { madeWorktrees } from "./worktrees.ts";
 
 /** `projects.carryOver` without `dryRun: true`: the run is the engine's, at every start, since #483 (#715). */
@@ -191,6 +191,10 @@ export async function applyProject(tx: Tx, entry: PlannedProject, made: Made, gr
 		}
 		// Documents in a commit are not plain objects: copied through JSON, as every commit here copies them.
 		const copy: AgentProfile = JSON.parse(JSON.stringify(template));
+		// The template's own (variables.ts, #1756): a copy is another agent, given an incarnation of its own, never its
+		// template's: below, in this commit, when its values are queued (`bindCopySource`), else as anything of its variables
+		// is first recorded.
+		delete copy.incarnation;
 		delete copy.allowEverything;
 		delete copy.readFolders;
 		delete copy.madeBy;
@@ -215,7 +219,11 @@ export async function applyProject(tx: Tx, entry: PlannedProject, made: Made, gr
 		memory.agents[copy.id] = { enabled: memoryOn, notes: [], next: 1 };
 		madeHere.push({ id: copy.id, memory: memoryOn });
 		const names = planned.variables.filter((name) => valuesNow.includes(name));
-		if (names.length > 0) doc.carry.secrets.push({ copyId: copy.id, templateId: template.id, names, tries: 0, lastError: null });
+		if (names.length > 0) {
+			doc.carry.secrets.push({ copyId: copy.id, templateId: template.id, names, tries: 0, lastError: null });
+			// In the same commit: the agent the values are to come from, so that another given its id meanwhile gives none (#1756).
+			await bindCopySource(tx, template.id, copy.id, names);
+		}
 		copyOf[planned.template] = copy.id;
 		madeNow.push(copy.id);
 	}
@@ -441,7 +449,12 @@ export const carryOver: Feature = (host, engine) => {
 					continue;
 				}
 				try {
-					await copyAgentValues(item.templateId, item.copyId, item.names);
+					// Given up for good, not tried again, when the agent of the template's id is not the one the copy was made from,
+					// or the agent of the copy's id is not the copy it was queued for (#1756), or the copy was queued by an engine that
+					// did not record which they were: its names stay unset.
+					if (!(await copyAgentValues(item.templateId, item.copyId, item.names))) {
+						engine.log("carrying over: the variables' values of", item.copyId, "were not copied, since the agents", item.templateId, "and", item.copyId, "could not be shown to be the ones it was queued from and for; they are left for the person to set");
+					}
 					outcome.set(item.copyId, null);
 				} catch (error) {
 					outcome.set(item.copyId, error instanceof Error ? error.message : String(error));
@@ -454,6 +467,7 @@ export const carryOver: Feature = (host, engine) => {
 					const error = outcome.get(item.copyId)!;
 					return error === null ? [] : [{ ...item, tries: item.tries + 1, lastError: error }];
 				});
+				await forgetCopySources(tx, [...outcome].filter(([, error]) => error === null).map(([copy]) => copy));
 			}, engine.context());
 		});
 		secretsQueue = next.catch((error) => engine.log("carrying over could not copy variables' values:", error instanceof Error ? error.message : error));

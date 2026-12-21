@@ -99,6 +99,11 @@ export type CarryRecord = {
 	folders: Record<string, string>;
 	copies: Record<string, string>;
 	notes: Record<string, { projectId: string; noteId: string } | "left">;
+	/**
+	 * Copies whose variables' values are still to be copied (9.5). Which agent each is to take them from is recorded, in the
+	 * commit that queues it, where this document never says it (variables.ts, `bindCopySource`): `templateId` is a name's
+	 * slug, which another agent can be given before the copy is made (#1756).
+	 */
 	secrets: { copyId: string; templateId: string; names: string[]; tries: number; lastError: string | null }[];
 };
 
@@ -848,6 +853,7 @@ export const projects: Feature = (host, engine) => {
 					// copies to map them to yet), every allowed command, and neither Allow everything nor the variables' values. The
 					// variables' names and the memory switch are copied below, by the features that keep them.
 					agent = structuredClone(template);
+					delete agent.incarnation; // The template's own (variables.ts): a copy is another agent.
 					delete agent.allowEverything;
 					delete agent.readFolders;
 					delete agent.variables;

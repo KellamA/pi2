@@ -1,5 +1,6 @@
 // The app's own durable state, and the in-memory list of things waiting on the person.
 
+import { randomUUID } from "node:crypto";
 import type { BrowserSettings } from "./browser.ts";
 import type { ComputerSettings } from "./computer.ts";
 import type { ReferenceFile } from "./reference.ts";
@@ -93,7 +94,21 @@ export type AgentProfile = {
 	 * put back by `agents.restore`, and deleted for good only by the person (`agents.delete`).
 	 */
 	removedAt?: number;
+	/**
+	 * Private (#1756): an opaque marker of this agent's incarnation, which the variables' records of its id are bound to
+	 * (variables.ts), so that another agent given the id later, by whatever path, never takes them. No secret and no
+	 * Keychain account. Made in the commit that makes an agent whose id its name alone makes (and the starters), or by
+	 * variables.ts as it first records anything for the agent; kept as stored by every save, never taken from a request or
+	 * copied to another agent, and never sent (`shownAgent`), logged or compared.
+	 */
+	incarnation?: string;
 };
+
+/** An agent as it is sent to an app or a phone: without what is the engine's own (`incarnation`). */
+export function shownAgent(agent: AgentProfile): Omit<AgentProfile, "incarnation"> {
+	const { incarnation: _, ...shown } = agent;
+	return shown;
+}
 
 /** A variable of an agent's own: its name, and whether a value is kept for it in the Keychain. */
 export type AgentVariable = { name: string; set: boolean };
@@ -243,9 +258,10 @@ export const Agents = defineDoc<{ agents: Record<string, AgentProfile> }>({
 	checkpointWhen: () => true,
 });
 
+/** In the commit that makes them, as on a first launch or once the agents are gone: each a new incarnation of its id. */
 export function starterAgents(now: number): AgentProfile[] {
 	const base = { model: null, thinkingLevel: null, cwd: null, maxTurns: null };
-	return [
+	const starters: AgentProfile[] = [
 		{
 			...base,
 			id: "atlas",
@@ -280,6 +296,7 @@ export function starterAgents(now: number): AgentProfile[] {
 			createdAt: now + 2,
 		},
 	];
+	return starters.map((agent) => ({ ...agent, incarnation: randomUUID() }));
 }
 
 // ---- Inbox: approvals and questions a run is waiting on
