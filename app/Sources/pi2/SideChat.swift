@@ -20,10 +20,12 @@ enum SideChatWords {
     static let close = "Close the side chat (⌃⌘W). It is put away in the Archive, where it can be read."
 
     /// The model menu's help beside its message field (#1347): what a choice is for, and where the model in use comes from.
-    static func modelHelp(_ source: SideChatModelSource?) -> String {
+    static func modelHelp(_ source: SideChatModelSource?, models: [ModelInfo]) -> String {
         let now = switch source?.from {
         case "project"?: "It is the one picked for this project’s side chats."
         case "last"?: "None is picked for this project, so it is the one last picked for any side chat."
+        // Held, no other tried (#1736): others may well be offered.
+        case "none"? where LocalModelGone.heldBySideChat(source, in: models) != nil: LocalModelGone.sideChatOrigin()
         case "none"?: "None it could use is offered now."
         default: "None is picked, so it is the orchestrator’s."
         }

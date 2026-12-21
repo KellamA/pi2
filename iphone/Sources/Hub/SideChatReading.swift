@@ -37,6 +37,8 @@ struct SideChatReading {
         case .some(.project): "It is the one picked for this project’s side chats."
         case .some(.last): "None is picked for this project, so it is the one last picked for any side chat."
         case .some(.orchestrator): "None is picked, so it is the orchestrator’s."
+        // Held, no other tried (#1736): others may well be offered.
+        case .some(.none) where LocalModelGone.heldBySideChat(choice, in: models) != nil: LocalModelGone.sideChatOrigin(onPhone: true)
         case .some(.none): "None it could use is offered now."
         case nil: ""
         }

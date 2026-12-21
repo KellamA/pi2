@@ -461,7 +461,7 @@ struct ChatView: View {
                 if isChat, let web = state?.web { ChatWebSwitch(engine: engine, id: id, on: web) }
                 // A side chat's model, the project's for its side chats from the next question (#1347).
                 if isSideChat, let agent = state?.agent {
-                    ModelMenu(engine: engine, id: id, agent: agent, help: SideChatWords.modelHelp(state?.sideChatModel), next: state?.sideChatModel?.next, noneOffered: state?.sideChatModel?.from == "none", nextOnly: state?.sideChatModel != nil)
+                    ModelMenu(engine: engine, id: id, agent: agent, help: SideChatWords.modelHelp(state?.sideChatModel, models: engine.allModels), next: state?.sideChatModel?.next, noneOffered: state?.sideChatModel?.from == "none", nextOnly: state?.sideChatModel != nil, held: LocalModelGone.heldBySideChat(state?.sideChatModel, in: engine.allModels))
                         .menuStyle(.button)
                         .buttonStyle(.borderless)
                         .controlSize(.small)
@@ -672,6 +672,8 @@ struct ModelMenu: View {
     var noneOffered = false
     /// A side chat's: the menus show `next` alone, and nothing chosen when it is nil, never the running answer's model.
     var nextOnly = false
+    /// A side chat's model that an earlier pi² ran on this Mac, held with no other tried (#1736): no sign-in brings it back.
+    var held: ModelRef? = nil
 
     /// The model and thinking level the menus show and change.
     private var model: ModelRef? { nextOnly ? next?.ref : next?.ref ?? agent?.model }
@@ -683,6 +685,7 @@ struct ModelMenu: View {
     }
 
     private var menuHelp: String {
+        if noneOffered, let held { return LocalModelGone.words(held, .sideChat) }
         if noneOffered { return "No model the side chat could use is offered now. Choose one that is, or sign in again in Settings › Providers." }
         // A model that ran on this Mac is held, not passed by (#1736): connecting a provider brings it back no more.
         if let held = model, LocalModelGone.isGone(held, in: engine.allModels) { return LocalModelGone.words(held, .conversation) }

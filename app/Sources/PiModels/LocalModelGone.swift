@@ -1,12 +1,13 @@
 import Foundation
 
-/// A stored choice of a model that ran on this Mac (`local/<id>`) that the Mac does not have now (#1736): its pack
-/// removed, or pi² no longer running models itself (#1737). The engine holds such a choice where it was made rather than
-/// putting another model in its place, and what runs on it stops before anything is sent (`missingLocal` in
-/// engine/src/defaultmodel.ts). These are the words both apps show beside such a choice, so that the person knows to
-/// choose another model. The choice, and the label it has always had, are left as they are: only the person changes it.
+/// A stored choice of a model that an earlier pi² ran on this Mac itself (`local/<id>`) (#1736). pi² runs no models
+/// itself now (#1738), so no such model is ever offered again, and no sign-in or setting-up brings one back. The engine
+/// holds such a choice where it was made rather than putting another model in its place, and what runs on it stops
+/// before anything is sent (`localChoice` in engine/src/defaultmodel.ts). These are the words both apps show beside such a
+/// choice, so that the person knows to choose another model. The choice, and the label it has always had, are left as
+/// they are: only the person changes it.
 public enum LocalModelGone {
-    /// The provider of the models that ran on this Mac.
+    /// The provider of the models an earlier pi² ran on this Mac.
     public static let provider = "local"
 
     /// Where the choice is kept, which says what stops on it and where another is chosen.
@@ -31,12 +32,18 @@ public enum LocalModelGone {
         return !models.contains { $0.ref == ref }
     }
 
-    /// What is said beside the choice: that the model is not set up, that nothing takes its place, and where to choose
-    /// another. On a phone, which lists only the models the Mac offers, it also says where a model not listed is connected.
+    /// The side chat's model the engine held, trying no other in its place (`from` "none" with it `gone`): one that ran
+    /// on this Mac. Nil for any other side chat, whose words say what to sign in to or choose as before.
+    public static func heldBySideChat(_ source: SideChatModelSource?, in models: [ModelInfo]) -> ModelRef? {
+        guard let source, source.from == "none", let gone = source.gone, isGone(gone, in: models) else { return nil }
+        return gone
+    }
+
+    /// What is said beside the choice: that an earlier pi² ran the model and pi² runs none now, that nothing takes its
+    /// place, and where to choose another. On a phone, which lists only the models the Mac offers, it also says where a
+    /// model not listed is connected.
     public static func words(_ ref: ModelRef, _ place: Place, onPhone: Bool = false) -> String {
-        let held = onPhone
-            ? "\(ref.modelId) ran on your Mac and is not set up there now. pi² puts no other model in its place"
-            : "\(ref.modelId) ran on this Mac and is not set up here now. pi² puts no other model in its place"
+        let held = "\(ref.modelId) was run on \(onPhone ? "your" : "this") Mac by an earlier pi². pi² runs no models itself now, and puts no other model in its place"
         let then = switch place {
         case .agentDefault: ", so agents with no model of their own stop before anything is sent until you choose another model above."
         case .chatDefault: ", so a chat that starts on it stops before anything is sent until you choose another model above or in the chat."
@@ -47,8 +54,14 @@ public enum LocalModelGone {
         return held + then + (onPhone ? " " + connectOnTheMac : "")
     }
 
+    /// Where the side chat's model comes from, in its menu's help, when the engine held such a model: in place of "None
+    /// it could use is offered now.", which another model offered would make untrue.
+    public static func sideChatOrigin(onPhone: Bool = false) -> String {
+        "The one picked was run on \(onPhone ? "your" : "this") Mac by an earlier pi², and no other is used in its place."
+    }
+
     /// The phone's line under a model menu's title, where there is no room for the whole of `words`.
-    public static let phoneMenuNote = "Not set up on your Mac now. Choose another model."
+    public static let phoneMenuNote = "An earlier pi² ran it on your Mac. Choose another model."
 
     /// Where a model the phone does not list is connected.
     public static let connectOnTheMac = "A model your Mac does not offer yet is connected on the Mac, in Settings › Providers."

@@ -22,8 +22,8 @@ func checkLocalModelGone() {
     guard !LocalModelGone.isGone(gone, in: []), !LocalModelGone.isGone(nil, in: models) else {
         fail("local model gone: said before the Mac sent its models, or of no choice")
     }
-    let mac = "qwen3-8b ran on this Mac and is not set up here now. pi² puts no other model in its place"
-    let phone = "qwen3-8b ran on your Mac and is not set up there now. pi² puts no other model in its place"
+    let mac = "qwen3-8b was run on this Mac by an earlier pi². pi² runs no models itself now, and puts no other model in its place"
+    let phone = "qwen3-8b was run on your Mac by an earlier pi². pi² runs no models itself now, and puts no other model in its place"
     let connect = " A model your Mac does not offer yet is connected on the Mac, in Settings › Providers."
     let expected: [(LocalModelGone.Place, String)] = [
         (.agentDefault, ", so agents with no model of their own stop before anything is sent until you choose another model above."),
@@ -41,6 +41,26 @@ func checkLocalModelGone() {
     for words in expected.flatMap({ [LocalModelGone.words(gone, $0.0), LocalModelGone.words(gone, $0.0, onPhone: true)] }) {
         // Neither app says another model is used in its place, nor that signing in brings it back.
         guard !words.contains("instead"), !words.contains("sign in"), !words.contains("demo") else { fail("local model gone: \(words) names a fallback") }
+        // pi² runs no models itself now (#1738): nothing may suggest setting one up again, or that it may come back.
+        guard !words.contains("set up"), !words.contains("until it is back"), !words.contains("is back") else { fail("local model gone: \(words) offers a retired way back") }
+    }
+    // The side chat: held only where the engine tried no other model in its place, and then its help says so, not "sign in".
+    let source = { (json: String) -> SideChatModelSource in
+        guard let read = try? JSONDecoder().decode(SideChatModelSource.self, from: Data(json.utf8)) else { fail("local model gone: \(json) did not decode") }
+        return read
+    }
+    let none = source(#"{"from":"none","gone":{"provider":"local","modelId":"qwen3-8b"},"next":null}"#)
+    guard LocalModelGone.heldBySideChat(none, in: models) == gone,
+          LocalModelGone.heldBySideChat(source(#"{"from":"none","gone":{"provider":"anthropic","modelId":"gone"},"next":null}"#), in: models) == nil,
+          LocalModelGone.heldBySideChat(source(#"{"from":"none","gone":null,"next":null}"#), in: models) == nil,
+          LocalModelGone.heldBySideChat(source(#"{"from":"last","gone":{"provider":"local","modelId":"qwen3-8b"},"next":{"provider":"demo","modelId":"demo-1","thinkingLevel":null}}"#), in: models) == nil,
+          LocalModelGone.heldBySideChat(none, in: []) == nil, LocalModelGone.heldBySideChat(nil, in: models) == nil else {
+        fail("local model gone: the side chat's held model is not told apart from a model of another provider, an older engine's fallback or a list not sent")
+    }
+    guard LocalModelGone.sideChatOrigin() == "The one picked was run on this Mac by an earlier pi², and no other is used in its place.",
+          LocalModelGone.sideChatOrigin(onPhone: true) == "The one picked was run on your Mac by an earlier pi², and no other is used in its place.",
+          LocalModelGone.phoneMenuNote == "An earlier pi² ran it on your Mac. Choose another model." else {
+        fail("local model gone: the side chat's origin or the phone's menu note is \(LocalModelGone.sideChatOrigin()) / \(LocalModelGone.phoneMenuNote)")
     }
     print("pi2-client-check: a model that ran on this Mac and is gone is said to be held, with where to choose another, on the Mac and the phone")
 }

@@ -265,7 +265,7 @@ struct SettingsTests {
         #expect(SettingsAgentDefault.usedLast(SettingsSource(connected: true, projects: [], agents: [])) == "The model used last")
     }
 
-    /// A default that ran on the Mac and is not set up there now is held, not fallen back from (#1736): the picker keeps
+    /// A default an earlier pi² ran on the Mac is held, not fallen back from (#1736): the picker keeps
     /// its row and label, nothing says another model is used, and Settings says to choose one, here or on the Mac.
     @Test func aDefaultThatRanOnTheMacAndIsGoneIsHeldNotFallenBack() throws {
         let models = try decode([ModelInfo].self, #"[{"provider":"demo","providerName":"Demo","id":"demo-1","name":"Demo model","thinkingLevels":[]}]"#)
@@ -273,7 +273,7 @@ struct SettingsTests {
         let event = try decode(JSONValue.self, #"{"event":"agentDefault","model":{"provider":"local","modelId":"qwen3-8b"},"thinkingLevel":null,"using":{"provider":"local","modelId":"qwen3-8b"},"fellBack":false}"#)
         let state = try #require(SettingsAgentDefault(event))
         let source = SettingsSource(connected: true, projects: [], agents: [], agentDefault: state, allModels: models)
-        let words = "qwen3-8b ran on your Mac and is not set up there now. pi² puts no other model in its place, so agents with no model of their own stop before anything is sent until you choose another model above. A model your Mac does not offer yet is connected on the Mac, in Settings › Providers."
+        let words = "qwen3-8b was run on your Mac by an earlier pi². pi² runs no models itself now, and puts no other model in its place, so agents with no model of their own stop before anything is sent until you choose another model above. A model your Mac does not offer yet is connected on the Mac, in Settings › Providers."
         #expect(SettingsAgentDefault.fellBackWords(state, source) == nil)
         #expect(SettingsAgentDefault.heldWords(state, source) == words)
         #expect(SettingsAgentDefault.notOfferedRow(state, source)?.label == "qwen3-8b (not connected)", "its row and label are kept")

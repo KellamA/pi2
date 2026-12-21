@@ -64,7 +64,14 @@ struct SideChatTests {
         let heldState = try decoded(ConversationState.self, state(["sideChatModel": ["from": "none", "gone": local, "next": NSNull()] as [String: Any]]))
         let held = SideChatReading(id: id, state: heldState, archived: [], models: models)
         #expect(held.modelLabel == "No model available" && held.selectedModel == nil)
-        #expect(held.goneLine == "qwen3-8b ran on your Mac and is not set up there now. pi² puts no other model in its place, so the side chat answers nothing until you choose another model below, then ask again. A model your Mac does not offer yet is connected on the Mac, in Settings › Providers.")
+        // Its menu's help says it was held, not that none is offered, and nothing of signing in or setting it up again.
+        #expect(held.modelHelp == "The model for this project’s side chats, from the next question. The one picked was run on your Mac by an earlier pi², and no other is used in its place.")
+        #expect(SideChatModelMenus.origin(held.modelHelp) == "The one picked was run on your Mac by an earlier pi², and no other is used in its place.")
+        #expect(none.modelHelp.hasSuffix("None it could use is offered now."), "a model of another provider keeps its words")
+        for words in [held.modelHelp, held.goneLine ?? ""] {
+            #expect(!words.contains("sign in") && !words.contains("set up"), "\(words)")
+        }
+        #expect(held.goneLine == "qwen3-8b was run on your Mac by an earlier pi². pi² runs no models itself now, and puts no other model in its place, so the side chat answers nothing until you choose another model below, then ask again. A model your Mac does not offer yet is connected on the Mac, in Settings › Providers.")
         // An older Mac that passed it by says what it answers on instead, as before.
         let passedState = try decoded(ConversationState.self, state(["sideChatModel": ["from": "last", "gone": local, "next": next] as [String: Any]]))
         #expect(SideChatReading(id: id, state: passedState, archived: [], models: models).goneLine?.contains("Next model instead") == true)
