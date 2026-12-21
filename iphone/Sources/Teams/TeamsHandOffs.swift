@@ -31,15 +31,3 @@ struct TeamsHandOffs: View {
         }
     }
 }
-
-extension TeamHandoffReading {
-    init?(_ project: TeamsRow, projectID: String, now: Date = .now, agentName: (String) -> String?) {
-        guard let part = project.handoffs else { return nil }
-        var names: [String: String] = [:]
-        // Name only the visible leads of this project; the shared reading supplies its synthetic top.
-        for team in project.activeTeams where team.projectId == projectID && team.id != projectID {
-            names[team.id] = TeamWords.name(of: team, leadName: agentName(team.lead))
-        }
-        self.init(part, projectID: projectID, projectNames: names, now: now)
-    }
-}

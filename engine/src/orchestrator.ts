@@ -32,7 +32,7 @@
 // `project` section's texts for a team. Where teams are on for no project (the preview off, or no team), none of it
 // adds a field, a line, a timer or a document: what is kept of leads here is read only from projects where teams are on.
 
-import { type AgentChange, configure, type ConversationId, defineDoc, type DocumentReader, type EntryRecord, type HarnessSettings, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { type AgentChange, configure, type ConversationId, defineDoc, type DocumentReader, type EntryRecord, type HarnessSettings, InboxDoc, LiveDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { unknownTeamWords } from "./devices.ts";
@@ -733,12 +733,14 @@ const storedOrdinaryNeedKinds = new Set<unknown>(["question", "decision", "reach
 
 /** Dormant internal evidence only, uncut. A missing Needs singleton is empty only with proved standing; a failed
  * reader or store proof is unknown, and so are in-scope rows that are all malformed or ambiguous. Neither the answer
- * policy, registered cards nor the Inbox can add a row. */
+ * policy, registered cards nor the Inbox can add a row. At placement pass the invocation's existence reader beside
+ * the exact watcher proof: it proves existence in place of a conversation table read, never standing, and an
+ * overlapping creation of a conversation the read must place is unknown, not absent. */
 export async function teamOrdinaryNeedsIn(
-	tx: Tx, conversationId: number, watcherProofIn?: TeamWatcherProofIn,
+	tx: Tx, conversationId: number, watcherProofIn?: TeamWatcherProofIn, placement?: TeamPlacementExistence,
 ): Promise<TeamOrdinaryNeedEvidence[] | undefined> {
 	try {
-		const scope = await ordinaryNeedScopeIn(tx, conversationId, watcherProofIn);
+		const scope = await ordinaryNeedScopeIn(tx, conversationId, watcherProofIn, placement);
 		if (scope === undefined) return;
 		return (await storedOrdinaryNeedRowsIn(tx, scope))?.sort((a, b) => a.createdAt - b.createdAt || Number(a.id.slice(1)) - Number(b.id.slice(1)));
 	} catch {
@@ -749,16 +751,17 @@ export async function teamOrdinaryNeedsIn(
 /** A wait's id is the decimal number of its tool task (`String(api.taskId)`); nothing else is a live row. */
 const liveWaitId = /^[1-9][0-9]*$/u;
 
-/** Dormant live evidence, apart from stored needs and placement. Call in a read-only transaction with
- * `teamWatcherProofIn` from watchers.ts. Missing standing or classification is unknown, not an empty Inbox. The rows
- * carry no words and give no authority to answer. */
+/** Dormant live evidence, apart from stored needs. Call in a read-only transaction, or at placement with the
+ * invocation's evidence, with `teamWatcherProofIn` from watchers.ts. Missing standing or classification is unknown,
+ * not an empty Inbox. At placement a published running task of the wait's conversation can corroborate an Inbox
+ * sample, never supply one. The rows carry no words and give no authority to answer. */
 export async function teamLiveInboxNeedsIn(
-	tx: Tx, conversationId: number, inbox: Inbox, watcherProofIn?: TeamWatcherProofIn,
+	tx: Tx, conversationId: number, inbox: Inbox, watcherProofIn?: TeamWatcherProofIn, placement?: TeamPlacementEvidence,
 ): Promise<TeamOrdinaryNeedEvidence[] | undefined> {
 	try {
 		// Sample before the first await: a wait that begins during the scope read belongs to the next read.
 		const samples = inbox.waitingMetadata();
-		const scope = await ordinaryNeedScopeIn(tx, conversationId, watcherProofIn);
+		const scope = await ordinaryNeedScopeIn(tx, conversationId, watcherProofIn, placement);
 		if (scope === undefined) return;
 
 		const eligible: InboxWaitMetadata[] = [];
@@ -770,11 +773,21 @@ export async function teamLiveInboxNeedsIn(
 			let canSee = visible.get(conversation);
 			if (canSee === undefined) {
 				canSee = await scope.includes(conversation);
+				if (canSee === undefined) return; // Overlap at placement is unknown, not a partial or empty list.
 				visible.set(conversation, canSee);
 			}
-			if (canSee) eligible.push(sample);
+			// Scope first: a hidden wait's task is never looked up, so its staging cannot make the part unknown.
+			if (!canSee) continue;
+			if (placement !== undefined) {
+				const taskId = Number(id) as TaskId;
+				const facts = await placement.taskFacts(taskId);
+				if (facts === undefined) return; // Staging is unknown, unlike a published miss.
+				if (facts === null || facts.id !== taskId || facts.conversationId !== conversation ||
+					facts.abortRequested !== false || facts.status !== "running") continue;
+			}
+			eligible.push(sample);
 		}
-		// A later conversation's scope read can yield to a claim, cancellation or replacement of an earlier sample.
+		// A later scope or task read can yield to a claim, cancellation or replacement of an earlier sample.
 		// Check every original sample together after the last await, with no await between: a matching id proves nothing.
 		return eligible.filter((sample) => inbox.stillWaiting(sample))
 			.map(({ id, kind, conversation, createdAt }) => ({ id, kind, conversation, createdAt }))
@@ -784,7 +797,7 @@ export async function teamLiveInboxNeedsIn(
 	}
 }
 
-async function storedOrdinaryNeedRowsIn(tx: Tx, scope: OrdinaryNeedScope): Promise<TeamOrdinaryNeedEvidence[] | undefined> {
+async function storedOrdinaryNeedRowsIn(tx: Tx, scope: OrdinaryNeedScope<boolean | undefined>): Promise<TeamOrdinaryNeedEvidence[] | undefined> {
 	if (!await tx.hasDoc(Needs)) return [];
 	const items = stateRecord((await needsIn(tx)).items);
 	if (items === undefined) return;
@@ -809,8 +822,9 @@ async function storedOrdinaryNeedRowsIn(tx: Tx, scope: OrdinaryNeedScope): Promi
 		if (!isOrdinaryTeamNeedKind(kind) || !storedOrdinaryNeedKinds.has(kind) || !stateChatId(chat)) continue;
 		let canSee = visible.get(chat);
 		if (canSee === undefined) {
-			canSee = await scope.includes(chat);
-			visible.set(chat, canSee);
+			const found = await scope.includes(chat);
+			if (found === undefined) return; // Do not turn overlap into a partial or empty list.
+			visible.set(chat, canSee = found);
 		}
 		if (!canSee) continue;
 		const number = Number(id.slice(1));
@@ -827,10 +841,17 @@ async function storedOrdinaryNeedRowsIn(tx: Tx, scope: OrdinaryNeedScope): Promi
 	return rows;
 }
 
-type OrdinaryNeedScope = { projectId: string; includes: (chat: number) => Promise<boolean> };
+type OrdinaryNeedScope<Visibility = boolean> = { projectId: string; includes: (chat: number) => Promise<Visibility> };
 
-/** One transaction's lineage and placement. First-match team lookups hide conflicts with retained or foreign records. */
-async function ordinaryNeedScopeIn(tx: Tx, receiver: number, watcherProofIn: TeamWatcherProofIn | undefined): Promise<OrdinaryNeedScope | undefined> {
+/** One transaction's lineage and placement. First-match team lookups hide conflicts with retained or foreign records.
+ * With a placement's existence reader, a conversation it cannot prove present or absent is unknown (undefined). */
+function ordinaryNeedScopeIn(tx: Tx, receiver: number, watcherProofIn: TeamWatcherProofIn | undefined): Promise<OrdinaryNeedScope | undefined>;
+function ordinaryNeedScopeIn(
+	tx: Tx, receiver: number, watcherProofIn: TeamWatcherProofIn | undefined, placement: TeamPlacementExistence | undefined,
+): Promise<OrdinaryNeedScope<boolean | undefined> | undefined>;
+async function ordinaryNeedScopeIn(
+	tx: Tx, receiver: number, watcherProofIn: TeamWatcherProofIn | undefined, placement?: TeamPlacementExistence,
+): Promise<OrdinaryNeedScope<boolean | undefined> | undefined> {
 	if (watcherProofIn === undefined || !stateChatId(receiver) || !await tx.hasDoc(Library) ||
 		!await tx.hasDoc(Projects) || !await tx.hasDoc(Teams) || !await tx.hasDoc(Agents)) return;
 	const { conversations } = await tx.doc(Library);
@@ -908,7 +929,11 @@ async function ordinaryNeedScopeIn(tx: Tx, receiver: number, watcherProofIn: Tea
 		const pin = pins.get(String(chat));
 		return pin === undefined ? !required : pin?.projectId === projectId && pin.teamId === teamId;
 	};
-	const exists = async (chat: number) => (await tx.conversation(chat as unknown as ConversationId))?.id === chat;
+	// After a placement's table write only its own existence proof may answer; never a Session table read.
+	const exists = async (chat: number) => {
+		const id = chat as unknown as ConversationId;
+		return placement === undefined ? (await tx.conversation(id))?.id === chat : placement.conversationExists(id);
+	};
 	const currentLead = (id: string, chat: number) => {
 		if (!teamStateId.test(id) || claims.get(chat) !== id || !pinFits(chat, id, false)) return;
 		const row = teams.get(id);
@@ -929,8 +954,16 @@ async function ordinaryNeedScopeIn(tx: Tx, receiver: number, watcherProofIn: Tea
 		path.add(parent);
 		parent = row.above;
 	}
-	if (await exists(receiver) !== true) return;
-	const proof = await watcherProofIn(tx, { projectId, teamId, lead: site.lead, conversationId: receiver });
+	let proof: Awaited<ReturnType<TeamWatcherProofIn>>;
+	if (placement === undefined) {
+		if (await exists(receiver) !== true) return;
+		proof = await watcherProofIn(tx, { projectId, teamId, lead: site.lead, conversationId: receiver });
+	} else {
+		// The same receiver standing the other placement reads use, which must agree with this lineage exactly.
+		const standing = await teamStatePlacementReceiverIn(tx, receiver, { conversationExists: placement.conversationExists, watcherProofIn });
+		if (standing?.projectId !== projectId || standing.team !== teamId || standing.lead !== site.lead) return;
+		proof = standing.watcher ? "watcher" : "non-watcher";
+	}
 	if (proof === "watcher") return { projectId, includes: async (chat: number) => chat === receiver };
 	if (proof !== "non-watcher" || marked.has(receiver)) return;
 
@@ -1050,7 +1083,9 @@ export async function teamWorkingIn(tx: Tx, conversationId: number): Promise<Tea
 }
 
 export type TeamReportRow = { conversation: number; at: number; outcome: NonNullable<Report["ended"]>["outcome"] };
-type TeamStatePlacement = Pick<Parameters<NonNullable<HarnessSettings["placeInput"]>>[3], "conversationExists"> & {
+type TeamPlacementEvidence = Parameters<NonNullable<HarnessSettings["placeInput"]>>[3];
+type TeamPlacementExistence = Pick<TeamPlacementEvidence, "conversationExists">;
+type TeamStatePlacement = TeamPlacementExistence & {
 	/** Use the exact watcher classifier (`teamWatcherProofIn`), not the installed `isWatcher` predicate. */
 	watcherProofIn?: TeamWatcherProofIn;
 };
