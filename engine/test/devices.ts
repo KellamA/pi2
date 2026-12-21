@@ -5133,6 +5133,8 @@ type FoldersOfferedFixture = {
 	ask: (session: string, method: string, params?: Record<string, unknown>) => Promise<any>;
 	/** Every line pi² Remote was given for the session. */
 	sent: (session: string) => any[];
+	/** A request of pi² Remote's own and its answer, on the one connection: every line the engine wrote before it was read. */
+	fence: () => Promise<unknown>;
 	endSession: (session: string) => Promise<unknown>;
 	revoke: (device: string) => Promise<unknown>;
 	/** Attaches of the device's own, with a presence signature neither of its keys made: each refused and counted, five suspend it. */
@@ -5141,7 +5143,7 @@ type FoldersOfferedFixture = {
 	serve: (handler: () => Promise<unknown>) => void;
 };
 async function foldersOfferedOnHandOff(fixture: FoldersOfferedFixture, failures: string[]): Promise<void> {
-	const { pair, ask, sent, endSession, revoke, refuseAttaches, serve } = fixture;
+	const { pair, ask, sent, fence, endSession, revoke, refuseAttaches, serve } = fixture;
 	const root = "/synthetic/pi2-offered";
 	const kept = `${root}/kept`;
 	const later = `${root}/later`;
@@ -5175,6 +5177,12 @@ async function foldersOfferedOnHandOff(fixture: FoldersOfferedFixture, failures:
 			release();
 			await request;
 		}
+	};
+	// The same, and every answer to it that pi² Remote was given. One written as the request ended may still be on its way
+	// to the stand-in, so none is taken for never sent until a later request of pi² Remote's own is answered behind it.
+	const answersWhile = async (session: string, id: string, meanwhile: () => Promise<unknown>) => {
+		await heldWhile(session, id, meanwhile);
+		await fence();
 		return sent(session).filter((message) => message.id === id);
 	};
 	await checkDeviceCase(failures, "a projects.folders answer handed to pi² Remote in the open session is what the phone may name back, masked as it was sent it", async () => {
@@ -5186,12 +5194,12 @@ async function foldersOfferedOnHandOff(fixture: FoldersOfferedFixture, failures:
 	});
 	await checkDeviceCase(failures, "a projects.folders answer whose session ended while it was made is not sent, offers nothing, and leaves the offer the phone was sent before", async () => {
 		const phone = await offeredKept("Ended session iPhone");
-		const answers = await heldWhile(phone.session, "ended meanwhile", () => endSession(phone.session));
+		const answers = await answersWhile(phone.session, "ended meanwhile", () => endSession(phone.session));
 		assert.deepEqual({ answers, offered: offered(phone.device) }, { answers: [], offered: [kept] });
 	});
 	await checkDeviceCase(failures, "a projects.folders answer whose device was revoked while it was made is not sent, and offers the revoked device nothing again", async () => {
 		const phone = await offeredKept("Revoked meanwhile iPhone");
-		const answers = await heldWhile(phone.session, "revoked meanwhile", () => revoke(phone.device));
+		const answers = await answersWhile(phone.session, "revoked meanwhile", () => revoke(phone.device));
 		assert.deepEqual({ answers, offered: offered(phone.device) }, { answers: [], offered: [] });
 	});
 	await checkDeviceCase(failures, "a projects.folders answer handed to pi² Remote while its device is suspended, before its session is closed, offers nothing, and leaves the offer the phone was sent before", async () => {
@@ -5221,7 +5229,7 @@ async function foldersOfferedOnHandOff(fixture: FoldersOfferedFixture, failures:
 	});
 	await checkDeviceCase(failures, "a projects.folders answer whose device five refused attaches suspended while it was made is not sent, and leaves the offer the phone was sent before", async () => {
 		const phone = await offeredKept("Suspended by refusals iPhone");
-		const answers = await heldWhile(phone.session, "five refused meanwhile", () => refuseAttaches(phone.device, 5));
+		const answers = await answersWhile(phone.session, "five refused meanwhile", () => refuseAttaches(phone.device, 5));
 		const suspended = devicesState().devices.find((one) => one.id === phone.device)!.suspendedAt !== null;
 		assert.deepEqual({ suspended, answers, offered: offered(phone.device) }, { suspended: true, answers: [], offered: [kept] });
 	});
@@ -5474,6 +5482,10 @@ const storageRefusalFailures: string[] = [];
 			pair: pairLive,
 			ask: (session, method, params) => remote.inSession(session, method, params),
 			sent: (session) => remote.sessionLines.get(session) ?? [],
+			fence: async () => {
+				const reply = await remote.call("remote.attachBegin");
+				assert.equal(typeof reply.result?.challenge, "string", "the engine answered on the same connection, still open");
+			},
 			endSession: (session) => remote.call("remote.sessionEnd", { session }),
 			revoke: (device) => deviceRequests["devices.revoke"]!({ device }, mac),
 			refuseAttaches: async (device, times) => {

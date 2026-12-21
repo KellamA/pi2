@@ -22,8 +22,9 @@
 // its folder from the conversation it was forked from but has no record of its own, #1254), nor one whose way cannot be
 // told. The record knows a worktree only by its path: one moved by hand is not known at its new place. Never a folder
 // that holds the data folder or a scratch folder (the home folder, `~/Library`, `/`), though a way may pass through
-// one. Each of pi²'s folders, each place on a way, and what a folder holds are told by identity on the disk (device and
-// inode) as well as by text, since macOS gives a folder more names than one that realpath keeps as given
+// one; nor one that would hold either once it is made (macOS empties `/tmp`, so after a restart the scratch folders are
+// not there until a command needs one), by the nearest folder on its way that is there (`placeOf`, #1254). Each of pi²'s
+// folders, each place on a way, and what a folder holds are told by identity on the disk (device and inode) as well as by text, since macOS gives a folder more names than one that realpath keeps as given
 // (`/System/Volumes/Data/…`, `/.nofollow/…`): so `/System/Volumes/Data` holds the data folder as `/` does (#1733); and
 // while the identity of one of pi²'s folders that is there cannot be read, nothing is offered. And never one whose path
 // holds something shaped like a key, which the masks of 5.7 would change (the phone could not send it back). Folders no
@@ -81,7 +82,7 @@
 import { type BigIntStats, constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { AgentDoc, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import type { Client } from "./clients.ts";
 import { commandEnvironment } from "./environment.ts";
@@ -359,20 +360,57 @@ function heldIn(path: string): Set<string> | null {
 }
 
 /**
+ * Where `folder`, which is not there, would be were it made now (#1254): `there`, the real path of the nearest place on
+ * its way that is there, and `path`, its names still missing after that; so that `/tmp/x` not made yet is known as
+ * `/private/tmp/x`, the real path it will have. Null when that cannot be told: a place that cannot be read, or a link
+ * that leads nowhere, which could come to lead anywhere.
+ */
+function placeOf(folder: string): { path: string; there: string } | null {
+	const missing: string[] = [];
+	for (let at = resolve(folder); ; at = dirname(at)) {
+		try {
+			lstatSync(at);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if ((code !== "ENOENT" && code !== "ENOTDIR") || at === dirname(at)) return null;
+			missing.unshift(basename(at));
+			continue;
+		}
+		const there = real(at);
+		return there === null ? null : { path: join(there, ...missing), there };
+	}
+}
+
+/**
  * pi²'s own folders (#1254): `own`, the data folder and the scratch folders, each as given and by its real path, which no
  * folder offered is in or holds; `ways`, those and the worktrees at the paths pi²'s record names, which no folder used
  * may pass through on its way; and the identities of each (#1733), since macOS gives a folder more than one absolute
  * name that realpath keeps as given (`/System/Volumes/Data/…` beside the ordinary one, `/.nofollow/…`), so that no
  * comparison of text alone tells them. `ownNames`, each own folder's names from `/`, by which `holdsOwn` looks for it
- * under a folder. `untold` when the identity of one that is there cannot be read: then no folder used lends any.
+ * under a folder. For an own folder not there now, its real path is the one it would have, and `ownIds` and `ownNames`
+ * have the nearest folder on its way that is there, which will hold it (`placeOf`). `untold` when the identity of one
+ * that is there cannot be read, or where one not there would be: then no folder used lends any.
  */
 type Privates = { own: string[]; ways: string[]; ownIds: Set<string>; wayIds: Set<string>; ownNames: string[][]; untold: boolean };
 
-function privateFolders(home: string, worktrees: readonly string[]): Privates {
-	const given = [home, scratchRoot(home)];
-	const own = [...new Set([...given, ...given.map((folder) => real(folder) ?? folder)])];
-	const ways = [...new Set([...own, ...worktrees, ...worktrees.map((folder) => real(folder) ?? folder)])];
+export function privateFolders(home: string, worktrees: readonly string[], scratch = scratchRoot(home)): Privates {
+	const given = [home, scratch];
 	let untold = false;
+	// The real folders that would hold an own folder that is not there now.
+	const holders: string[] = [];
+	const placed = given.map((folder) => {
+		const found = real(folder);
+		if (found !== null) return found;
+		const place = placeOf(folder);
+		if (place === null) {
+			untold = true;
+			return folder;
+		}
+		holders.push(place.there);
+		return place.path;
+	});
+	const own = [...new Set([...given, ...placed])];
+	const ways = [...new Set([...own, ...worktrees, ...worktrees.map((folder) => real(folder) ?? folder)])];
 	const ids = (folders: readonly string[]) => {
 		const found = new Set<string>();
 		for (const folder of folders) {
@@ -382,16 +420,19 @@ function privateFolders(home: string, worktrees: readonly string[]): Privates {
 		}
 		return found;
 	};
-	const ownIds = ids(own);
+	// The holders only among what `holdsOwn` looks for, never among the ways: a folder beside the own one, in the same
+	// holder (another folder in /tmp), lends as it does once the own one is there.
+	const ownIds = ids([...own, ...holders]);
 	const wayIds = ids(ways);
-	const ownNames = [...new Set(own.map((folder) => resolve(folder)))].map((folder) => folder.split("/").filter((name) => name !== ""));
+	const ownNames = [...new Set([...own, ...holders].map((folder) => resolve(folder)))].map((folder) => folder.split("/").filter((name) => name !== ""));
 	return { own, ways, ownIds, wayIds, ownNames, untold };
 }
 
 /**
- * Whether folder `found` (a real path) is or holds one of pi²'s own folders under another name (#1733): each tail of an
- * own folder's names, from the whole path to its last name, is looked for under `found`, a name at a time with no link
- * followed, and is one if its identity is the own folder's. So `/System/Volumes/Data`, or the home folder by that name,
+ * Whether folder `found` (a real path) is or holds one of pi²'s own folders under another name (#1733), or, for one not
+ * there now, the nearest folder that will hold it (#1254): each tail of such a folder's names, from the whole path to
+ * its last name, is looked for under `found`, a name at a time with no link followed, and is one if its identity is one
+ * of theirs. So `/System/Volumes/Data`, or the home folder by that name,
  * holds the data folder; a folder holding only a link to it, or a folder of the same name, does not. A name that is
  * there but cannot be read counts as one, since what is under it cannot be told. `found` itself is read once, and then
  * each name of a tail at most once.
@@ -480,7 +521,7 @@ export function realOutside(path: string, privates: Privates): string | null {
  * told (#1254); nor by another name for either, by identity (#1733). Each path used is judged by itself, so a folder
  * another path reaches safely is still offered by that one.
  */
-function lent(path: string, privates: Privates): string | null {
+export function lent(path: string, privates: Privates): string | null {
 	const found = real(path);
 	const mine = (one: string) => privates.own.some((folder) => within(one, folder) || within(folder, one));
 	if (found === null || mine(path) || mine(resolve(path)) || mine(found)) return null;

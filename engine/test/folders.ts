@@ -23,6 +23,7 @@ import {
 	IN_GIT,
 	IN_PI2,
 	keepFolders,
+	lent,
 	linkPath,
 	linkTargets,
 	MAX_FOLDERS,
@@ -43,6 +44,7 @@ import {
 	PREVIEWS_PER_MINUTE,
 	previewCounted,
 	previewFile,
+	privateFolders,
 	TOO_MANY_PREVIEWS,
 	tooLarge,
 } from "../src/folders.ts";
@@ -817,6 +819,85 @@ const sameFolder = (alias: string, path: string) => {
 	await both([neighbour, third], "the record readable again");
 	step(
 		`pi²'s folders under another absolute name (${tried} of ${prefixes.length} tried here; see any skip above) are told by device and inode: the data folder, a scratch folder, one holding them, a way through a worktree, the kept answer and a phone's project too; the neighbour is offered by either name, and a worktree whose identity cannot be read lets nothing lend`,
+	);
+}
+
+{
+	// A scratch root not there now (#1254): macOS empties /tmp, a link to /private/tmp, so after a restart the scratch
+	// folders are made again only when a command needs one. A folder that will hold them then lends nothing before either,
+	// by its real path or another name macOS gives it, though the scratch root is known by its path through the link; the
+	// folders beside them lend, before, while and after they are there. The same for a data folder not made yet, to the
+	// picker, its kept answer and in a commit. A link in this test's own temporary folder stands for /tmp.
+	const base = join(work, "not-made");
+	const [realTmp, project, neighbour] = ["private/tmp", "private/tmp/project", "neighbour"].map((name) => join(base, name));
+	for (const folder of [realTmp, project, neighbour]) mkdirSync(folder, { recursive: true });
+	const tmp = join(base, "tmp");
+	symlinkSync(realTmp, tmp);
+	const short = join(realTmp, "pi2-0");
+	const beside = join(short, "beside");
+	const scratch = join(tmp, "pi2-0", "scratch-0");
+	// In the neighbour, folders named as those that will hold the scratch root: that does not make it hold one.
+	mkdirSync(join(neighbour, "tmp", "pi2-0"), { recursive: true });
+	const names: ((path: string) => string)[] = [(path) => path];
+	for (const prefix of prefixes) {
+		if (sameFolder(`${prefix}${base}`, base)) names.push((path) => `${prefix}${path}`);
+		else console.log(`skip this Mac gives its folders no second name under ${prefix}, so a scratch root not made yet is not tried by it`);
+	}
+	const judged = (why: string, holders: string[], others: string[]) => {
+		const privates = privateFolders(standHome, [], scratch);
+		for (const name of names) {
+			for (const folder of holders) assert.equal(lent(name(folder), privates), null, `${why}: ${name(folder)} lends nothing`);
+			for (const folder of others) assert.equal(lent(name(folder), privates), realpathSync.native(name(folder)), `${why}: ${name(folder)} lends`);
+		}
+		assert.equal(lent(tmp, privates), null, `${why}: nor the link`);
+		assert.equal(lent(join(tmp, "project"), privates), project, `${why}: a folder beside it, through the link`);
+	};
+	const above = [realTmp, dirname(realTmp), base];
+	judged("neither folder made", above, [project, neighbour]);
+	mkdirSync(beside, { recursive: true });
+	judged("the short private folder made", [short, ...above], [beside, project, neighbour]);
+	mkdirSync(join(scratch, "1"), { recursive: true });
+	judged("the scratch root made", [join(short, "scratch-0", "1"), join(short, "scratch-0"), short, ...above], [beside, project, neighbour]);
+	rmSync(short, { recursive: true });
+	judged("gone again, as after a restart", above, [project, neighbour]);
+	// A link that leads nowhere on the way: where the scratch root would be cannot be told, so nothing lends.
+	symlinkSync(join(base, "nowhere"), short);
+	assert.equal(privateFolders(standHome, [], scratch).untold, true);
+	assert.equal(lent(neighbour, privateFolders(standHome, [], scratch)), null, "a link that leads nowhere on the scratch root's way");
+	rmSync(short);
+	judged("the link gone", above, [project, neighbour]);
+
+	const meta = (updatedAt: number) => ({ title: "", createdAt: 0, updatedAt, access: "read" });
+	const conversations = { "1": meta(40), "2": meta(30), "3": meta(20) };
+	const cwds: Record<string, string> = { "1": realTmp, "2": project, "3": neighbour };
+	const dataFolder = join(tmp, "pi2-data");
+	const stand = {
+		home: dataFolder,
+		agents: () => ({}),
+		library: () => ({ conversations }),
+		context: () => ({}),
+		harness: () => ({
+			snapshot: async (doc: unknown, id: unknown) => (doc === AgentDoc ? { cwd: cwds[String(id)] } : undefined),
+			observeCommits: () => ({ detach() {} }),
+		}),
+	} as unknown as Engine;
+	keepFolders(stand, () => 5_000_000);
+	const tx = {
+		doc: async (definition: unknown, id?: number) =>
+			definition === Projects ? { projects: {} } : definition === Agents ? { agents: {} } : definition === Library ? { conversations } : { cwd: cwds[String(id)] },
+		existingDoc: async () => undefined,
+	} as unknown as Tx;
+	const both = async (why: string) => {
+		assert.deepEqual((await offeredFolders(stand)).map((folder) => folder.path), [project, neighbour], `${why}: what a phone is sent`);
+		assert.deepEqual([...(await offeredIn(tx, dataFolder))], [project, neighbour], `${why}: what is offered in a commit`);
+	};
+	await both("a data folder not made yet");
+	mkdirSync(dataFolder);
+	await both("once it is made, the kept answer included");
+	rmSync(dataFolder, { recursive: true });
+	await both("gone again");
+	step(
+		`a folder that will hold a scratch root or a data folder not there now lends nothing, by its real path or another name (${names.length - 1} of ${prefixes.length} tried here; see any skip above), though that is known through a link as /tmp is; folders beside it lend before, while and after it is there; a way there that cannot be told lets nothing lend`,
 	);
 }
 
