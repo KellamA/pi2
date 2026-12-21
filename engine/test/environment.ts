@@ -4,8 +4,9 @@
 // variables that configure pi² (issue #195), and the run marker must still be passed on. The commands get their
 // conversation's scratch folder (src/scratch.ts, issue #180), which a sub-chat has its own of, an archived
 // conversation keeps and a deleted one loses. They get the variables the person gave their agent (src/variables.ts,
-// issue #96), whose values are in a Keychain service of this run's own and nowhere in the data folder or a backup; a
-// sub-chat gets its own agent's, a copy of the agent the names alone, and deleting the agent takes its values away.
+// issue #96), whose values are in a Keychain service of this run's own, in an item of each agent's own (#1756), and
+// nowhere in the data folder or a backup; a sub-chat gets its own agent's, a copy of the agent the names alone, and
+// deleting the agent takes its values away.
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
@@ -13,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import { type Dirent, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { commandEnvironment, passedOn } from "../src/environment.ts";
 import { describeScratch, scratchFolder, scratchGone, scratchRoot, sweepScratch } from "../src/scratch.ts";
 import { refusal, variablesAccount } from "../src/variables.ts";
@@ -32,8 +34,26 @@ const home = join(scratch, "home");
 mkdirSync(home);
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 const engines: ChildProcess[] = [];
-/** The Keychain items of the agents made here, removed at the end whatever happens. */
-const keychainAccounts: string[] = [];
+
+/**
+ * The Keychain account of an agent's own item (src/variables.ts, #1756): named by a private identity, which this test
+ * reads from its own throwaway data folder alone, where the engine records it. Undefined while the agent has none. Never
+ * printed: the checks below say only whether it is there and whether two are the same.
+ */
+function ownAccount(agentId: string): string | undefined {
+	const db = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+	try {
+		// Each write of the document is the whole of it (`checkpointWhen`), so its newest base is what it holds now.
+		const row = db
+			.prepare("SELECT r.content AS text FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL AND r.kind = 'base' ORDER BY r.document_id DESC, r.seq DESC LIMIT 1")
+			.get(JSON.stringify("pi2.variableOwners")) as { text: string } | undefined;
+		const agents: Record<string, unknown> = row === undefined ? {} : (JSON.parse(row.text).agents ?? {});
+		const owner = Object.hasOwn(agents, agentId) ? agents[agentId] : undefined;
+		return typeof owner === "string" ? `variables/owner/${owner}` : undefined;
+	} finally {
+		db.close();
+	}
+}
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -186,7 +206,6 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	// The agents' own variables, set before the conversation that runs the set-up command is made. Random, so that a
 	// value found anywhere can only have come from here.
 	const SERVICE = PI2_OWN.PI2_KEYCHAIN_SERVICE;
-	keychainAccounts.push(variablesAccount(agent), variablesAccount(helper));
 	const TOKEN = `token-${randomUUID()}`;
 	const HELPER_HOST = `helper-${randomUUID()}.example`;
 	await client.call("variables.set", { agentId: agent, name: "AGENT_TOKEN", value: TOKEN });
@@ -200,7 +219,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	assert.deepEqual(agentsNow().find((each) => each.id === agent).variables, [{ name: "AGENT_TOKEN", set: true }, { name: "AGENT_SPACED", set: true }], "the profile holds names, and whether each has a value");
 	assert.ok(!JSON.stringify(client.events.agents).includes(TOKEN), "the app is never sent a value");
 	const keychain = (account: string) => spawnSync("/usr/bin/security", ["find-generic-password", "-s", SERVICE, "-a", account, "-w"], { encoding: "utf8" });
-	assert.ok(keychain(variablesAccount(agent)).stdout.includes(TOKEN), "the value is in the Keychain, under the engine's service");
+	const agentAccount = ownAccount(agent), helperAccount = ownAccount(helper);
+	assert.ok(agentAccount !== undefined && helperAccount !== undefined && agentAccount !== helperAccount, "each agent given a value has an item of its own");
+	assert.ok(keychain(agentAccount).stdout.includes(TOKEN), "the value is in the Keychain, under the engine's service, in the agent's own item");
 
 	const { id } = await client.call("conversation.create", { agentId: agent });
 	await client.call("conversation.open", { id });
@@ -283,24 +304,28 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	assert.equal((await tool(id, "/bash echo \"[$AGENT_TOKEN]\"")).text.trim(), `[${TOKEN}-new]`, "a value replaced counts from the next command");
 	await client.call("variables.remove", { agentId: agent, name: "AGENT_SPACED" });
 	assert.equal((await tool(id, "/bash echo \"[$AGENT_SPACED]\"")).text.trim(), "[]", "a variable removed is no longer given");
-	assert.ok(!keychain(variablesAccount(agent)).stdout.includes("two words"), "and its value is gone from the Keychain");
+	assert.ok(!keychain(agentAccount).stdout.includes("two words"), "and its value is gone from the Keychain");
 	step("a value can be replaced, and a variable removed with its value");
 
 	// A copy of the agent has the names, not the values: the person sets them again for it.
 	const { id: copy } = await client.call("agents.duplicate", { id: agent });
-	keychainAccounts.push(variablesAccount(copy));
 	await client.until("the copy's variables", () => agentsNow()?.find((each) => each.id === copy)?.variables !== undefined);
 	assert.deepEqual(agentsNow().find((each) => each.id === copy).variables, [{ name: "AGENT_TOKEN", set: false }], "a copy gets the names, with no values");
 	assert.equal(keychain(variablesAccount(copy)).status, 44, "and nothing in the Keychain");
+	// An item of its own is named only once it is given a value: with none, nothing else in the Keychain is its either.
+	assert.ok(ownAccount(copy) === undefined, "nor an item of its own");
 	const { id: copied } = await client.call("conversation.create", { agentId: copy });
 	await client.call("conversation.open", { id: copied });
 	assert.equal((await tool(copied, "/bash echo \"[$AGENT_TOKEN]\"")).text.trim(), "[]", "so its commands do not get the original's value");
 	await client.call("variables.set", { agentId: copy, name: "AGENT_TOKEN", value: "the copy's own" });
 	assert.equal((await tool(copied, "/bash echo \"[$AGENT_TOKEN]\"")).text.trim(), "[the copy's own]", "until the person sets one for it");
+	const copyAccount = ownAccount(copy);
+	assert.ok(copyAccount !== undefined && copyAccount !== agentAccount, "into an item of its own");
 	assert.equal((await tool(id, "/bash echo \"[$AGENT_TOKEN]\"")).text.trim(), `[${TOKEN}-new]`, "which leaves the original's alone");
 	await client.call("agents.delete", { id: copy });
-	assert.equal(keychain(variablesAccount(copy)).status, 44, "deleting an agent removes its values from the Keychain");
-	assert.ok(keychain(variablesAccount(agent)).stdout.includes(TOKEN), "and only its own");
+	assert.equal(keychain(copyAccount).status, 44, "deleting an agent removes its values from the Keychain");
+	assert.ok(ownAccount(copy) === undefined, "and its identity, which no later agent of its id is given");
+	assert.ok(keychain(agentAccount).stdout.includes(TOKEN), "and only its own");
 	step("a copy of an agent gets the names of its variables, not the values; deleting an agent removes its values");
 
 	// ---- The scratch folder
@@ -379,11 +404,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	await stop(engine);
 } finally {
 	for (const engine of engines) await stop(engine);
-	// Whatever the engine left in this run's Keychain service, should a check have failed before it removed it.
-	for (const account of keychainAccounts) {
-		spawnSync("/usr/bin/security", ["delete-generic-password", "-s", PI2_OWN.PI2_KEYCHAIN_SERVICE, "-a", account]);
-		for (let i = 0; i < 4; i++) spawnSync("/usr/bin/security", ["delete-generic-password", "-s", PI2_OWN.PI2_KEYCHAIN_SERVICE, "-a", `${account}:${i}`]);
-	}
+	// Whatever the engine left in this run's Keychain service, under whatever account, should a check have failed before
+	// it removed it, goes with the service as the test exits, stopped by a signal too (testKeychain, patience.ts).
 	rmSync(scratch, { recursive: true, force: true });
 	rmSync(scratchRoot(home), { recursive: true, force: true });
 }

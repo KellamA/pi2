@@ -99,6 +99,11 @@ export type CarryRecord = {
 	folders: Record<string, string>;
 	copies: Record<string, string>;
 	notes: Record<string, { projectId: string; noteId: string } | "left">;
+	/**
+	 * Copies whose variables' values are still to be copied (9.5). Which agent each is to take them from is recorded, in the
+	 * commit that queues it, where this document never says it (variables.ts, `bindCopySource`): `templateId` is a name's
+	 * slug, which another agent can be given before the copy is made (#1756).
+	 */
 	secrets: { copyId: string; templateId: string; names: string[]; tries: number; lastError: string | null }[];
 };
 
