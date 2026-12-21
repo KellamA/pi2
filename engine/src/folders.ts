@@ -25,7 +25,8 @@
 // one; nor one that would hold either once it is made (macOS empties `/tmp`, so after a restart the scratch folders are
 // not there until a command needs one), by the nearest folder on its way that is there (`placeOf`, #1254). Each of pi²'s
 // folders, each place on a way, and what a folder holds are told by identity on the disk (device and inode) as well as by text, since macOS gives a folder more names than one that realpath keeps as given
-// (`/System/Volumes/Data/…`, `/.nofollow/…`): so `/System/Volumes/Data` holds the data folder as `/` does (#1733); and
+// (`/System/Volumes/Data/…`, `/.nofollow/…`): so `/System/Volumes/Data` holds the data folder as `/` does (#1733), and
+// so do the folders above that, `/System/Volumes` and `/System`, but nothing else in them (`DATA_VOLUME`, #1254); and
 // while the identity of one of pi²'s folders that is there cannot be read, nothing is offered. And never one whose path
 // holds something shaped like a key, which the masks of 5.7 would change (the phone could not send it back). Folders no
 // project has come first, the one used last first; then those of projects, the same way.
@@ -138,6 +139,12 @@ export type OfferedFolder = { path: string; name: string; where?: string; projec
 
 /** macOS's open(2) flag that refuses a symbolic link anywhere on the path, not only at its end (sys/fcntl.h). */
 const O_NOFOLLOW_ANY = 0x20000000;
+
+/**
+ * Where macOS mounts the data volume. `/Users`, `/private` and others are in it, and are reached from `/` by that short
+ * name too, so what is stored by the short name is also held by each folder above this one (#1254).
+ */
+const DATA_VOLUME = "/System/Volumes/Data";
 
 let wired: Engine | undefined;
 
@@ -389,9 +396,11 @@ function placeOf(folder: string): { path: string; there: string } | null {
  * comparison of text alone tells them. `ownNames`, each own folder's names from `/`, by which `holdsOwn` looks for it
  * under a folder. For an own folder not there now, its real path is the one it would have, and `ownIds` and `ownNames`
  * have the nearest folder on its way that is there, which will hold it (`placeOf`). `untold` when the identity of one
- * that is there cannot be read, or where one not there would be: then no folder used lends any.
+ * that is there cannot be read, or where one not there would be: then no folder used lends any. `mountIds`, when the data
+ * volume holds one of those `holdsOwn` looks for, the identities of DATA_VOLUME and each folder above it, which then
+ * hold it too, though none of its names says so (`/System/Volumes` for `/Users/…`); empty otherwise.
  */
-type Privates = { own: string[]; ways: string[]; ownIds: Set<string>; wayIds: Set<string>; ownNames: string[][]; untold: boolean };
+type Privates = { own: string[]; ways: string[]; ownIds: Set<string>; wayIds: Set<string>; ownNames: string[][]; mountIds: Set<string>; untold: boolean };
 
 export function privateFolders(home: string, worktrees: readonly string[], scratch = scratchRoot(home)): Privates {
 	const given = [home, scratch];
@@ -425,7 +434,13 @@ export function privateFolders(home: string, worktrees: readonly string[], scrat
 	const ownIds = ids([...own, ...holders]);
 	const wayIds = ids(ways);
 	const ownNames = [...new Set([...own, ...holders].map((folder) => resolve(folder)))].map((folder) => folder.split("/").filter((name) => name !== ""));
-	return { own, ways, ownIds, wayIds, ownNames, untold };
+	const privates: Privates = { own, ways, ownIds, wayIds, ownNames, mountIds: new Set(), untold };
+	if (holdsOwn(DATA_VOLUME, privates)) {
+		const holding = heldIn(DATA_VOLUME);
+		if (holding === null) privates.untold = true;
+		else privates.mountIds = holding;
+	}
+	return privates;
 }
 
 /**
@@ -433,7 +448,9 @@ export function privateFolders(home: string, worktrees: readonly string[], scrat
  * there now, the nearest folder that will hold it (#1254): each tail of such a folder's names, from the whole path to
  * its last name, is looked for under `found`, a name at a time with no link followed, and is one if its identity is one
  * of theirs. So `/System/Volumes/Data`, or the home folder by that name,
- * holds the data folder; a folder holding only a link to it, or a folder of the same name, does not. A name that is
+ * holds the data folder; a folder holding only a link to it, or a folder of the same name, does not. The folders above
+ * `/System/Volumes/Data` hold what it does by none of those tails, so they are told by their own identity (`mountIds`,
+ * #1254), by whatever name each is reached; the folders beside them are not among those. A name that is
  * there but cannot be read counts as one, since what is under it cannot be told. `found` itself is read once, and then
  * each name of a tail at most once.
  */
@@ -445,6 +462,7 @@ function holdsOwn(found: string, privates: Privates): boolean {
 		const code = (error as NodeJS.ErrnoException).code;
 		return code !== "ENOENT" && code !== "ENOTDIR";
 	}
+	if (privates.mountIds.has(`${top.dev}:${top.ino}`)) return true;
 	for (const names of privates.ownNames) {
 		tails: for (let from = 0; from <= names.length; from++) {
 			let at = found;

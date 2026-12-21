@@ -7,7 +7,8 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { appendFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { AgentDoc, type Tx } from "@earendil-works/pi-durable";
@@ -898,6 +899,177 @@ const sameFolder = (alias: string, path: string) => {
 	await both("gone again");
 	step(
 		`a folder that will hold a scratch root or a data folder not there now lends nothing, by its real path or another name (${names.length - 1} of ${prefixes.length} tried here; see any skip above), though that is known through a link as /tmp is; folders beside it lend before, while and after it is there; a way there that cannot be told lets nothing lend`,
+	);
+}
+
+{
+	// The folders above the data volume's own, /System/Volumes and /System, hold pi²'s folders too, though stored by a name
+	// that says nothing of them (/Users/…, #1254). None of the Mac's own folders is looked at here: every call folders.ts
+	// makes of the disk is answered from a tree in memory, in which, as on macOS, one folder is reached by several names
+	// that realpath keeps as given. The data folder stored by each of its names, the scratch root made or not; each folder
+	// holding them by each name and through links; and the folders beside those, which lend still.
+	type Place = { dev: bigint; ino: bigint; names: Map<string, Place>; target?: string };
+	let inodes = 1n;
+	const folder = (dev: bigint, names: Record<string, Place> = {}): Place => ({ dev, ino: ++inodes, names: new Map(Object.entries(names)) });
+	const link = (target: string): Place => ({ ...folder(1n), target });
+	const users = folder(2n, {
+		me: folder(2n, { data: folder(2n), project: folder(2n), "to-system": link("/System"), "to-volumes": link("/System/Volumes"), "to-library": link("/System/Library") }),
+	});
+	const privateTmp = folder(2n);
+	const privateFolder = folder(2n, { tmp: privateTmp });
+	// The data volume has a System of its own, another folder than /System.
+	const dataVolume = folder(2n, { Users: users, private: privateFolder, System: folder(2n, { Volumes: folder(2n) }) });
+	// In /System/Library, folders named as those on the data folder's way: that does not make it hold the data folder.
+	const namesake = folder(1n, { Volumes: folder(1n, { Data: folder(1n, { Users: folder(1n, { me: folder(1n, { data: folder(1n) }) }) }) }) });
+	const root = folder(1n, {
+		Users: users,
+		private: privateFolder,
+		tmp: link("/private/tmp"),
+		kept: folder(1n, { data: folder(1n), scratch: folder(1n) }),
+		System: folder(1n, { Library: namesake, Volumes: folder(1n, { Data: dataVolume, Preboot: folder(3n) }) }),
+	});
+	root.names.set(".nofollow", root);
+
+	const failure = (code: string) => Object.assign(new Error(code), { code });
+	/** What `path` names, and its real path; the last name's link is followed only if `follow`. */
+	const walk = (path: string, follow: boolean): { place: Place; path: string } => {
+		const pending = path.split("/").filter((name) => name !== "" && name !== ".");
+		let place = root;
+		let way: string[] = [];
+		while (pending.length > 0) {
+			const name = pending.shift()!;
+			const next = place.names.get(name);
+			if (next === undefined) throw failure("ENOENT");
+			if (next.target !== undefined && (follow || pending.length > 0)) {
+				// Every link here is absolute.
+				pending.unshift(...next.target.split("/").filter((part) => part !== ""));
+				place = root;
+				way = [];
+				continue;
+			}
+			place = next;
+			way.push(name);
+		}
+		return { place, path: `/${way.join("/")}` };
+	};
+	const info = ({ place }: { place: Place }) => ({
+		dev: place.dev,
+		ino: place.ino,
+		isDirectory: () => place.target === undefined,
+		isSymbolicLink: () => place.target !== undefined,
+		isFile: () => false,
+	});
+	let refused: string | undefined;
+	let clock = 6_000_000;
+	const realpath = (path: string) => walk(path, true).path;
+	const disk = { lstatSync: fs.lstatSync, statSync: fs.statSync, readlinkSync: fs.readlinkSync, realpathSync: fs.realpathSync };
+	Object.assign(fs, {
+		lstatSync: (path: string) => {
+			if (path === refused) throw failure("EACCES");
+			return info(walk(path, false));
+		},
+		statSync: (path: string) => info(walk(path, true)),
+		readlinkSync: (path: string) => {
+			const { target } = walk(path, false).place;
+			if (target === undefined) throw failure("EINVAL");
+			return target;
+		},
+		realpathSync: Object.assign((path: string) => realpath(path), { native: realpath }),
+	});
+	syncBuiltinESMExports();
+	try {
+		const meta = (updatedAt: number) => ({ title: "", createdAt: 0, updatedAt, access: "read" });
+		/** The picker, its kept answer and a commit, with the data folder at `dataFolder` and each of `paths` a conversation's, the first used last. */
+		const offering = (dataFolder: string, paths: string[]) => {
+			const conversations = Object.fromEntries(paths.map((_, n) => [String(n + 1), meta(1_000 - n)]));
+			const cwd = (id: unknown) => ({ cwd: paths[Number(id) - 1] });
+			const stand = {
+				home: dataFolder,
+				agents: () => ({}),
+				library: () => ({ conversations }),
+				context: () => ({}),
+				harness: () => ({
+					snapshot: async (doc: unknown, id: unknown) => (doc === AgentDoc ? cwd(id) : undefined),
+					observeCommits: () => ({ detach() {} }),
+				}),
+			} as unknown as Engine;
+			keepFolders(stand, () => clock);
+			const tx = {
+				doc: async (definition: unknown, id?: number) =>
+					definition === Projects ? { projects: {} } : definition === Agents ? { agents: {} } : definition === Library ? { conversations } : cwd(id),
+				existingDoc: async () => undefined,
+			} as unknown as Tx;
+			return async (expected: string[], why: string) => {
+				for (const time of ["first", "again"]) {
+					assert.deepEqual((await offeredFolders(stand)).map((one) => one.path), expected, `${why}: what a phone is sent, ${time}`);
+				}
+				assert.deepEqual([...(await offeredIn(tx, dataFolder))], expected, `${why}: what is offered in a commit`);
+			};
+		};
+
+		const mounted = ["/System", "/System/Volumes", "/System/Volumes/Data"];
+		const stored = ["/Users/me/data", "/System/Volumes/Data/Users/me/data", "/.nofollow/Users/me/data"];
+		const holders = [
+			...["/", ...mounted, "/Users", "/Users/me", "/private", "/private/tmp"].flatMap((path) => [path, `/.nofollow${path}`]),
+			...["/Users", "/Users/me", "/private", "/private/tmp"].map((path) => `/System/Volumes/Data${path}`),
+			"/Users/me/to-system",
+			"/Users/me/to-volumes",
+		];
+		const beside = [
+			"/System/Library",
+			"/.nofollow/System/Library",
+			"/System/Volumes/Preboot",
+			"/.nofollow/System/Volumes/Preboot",
+			"/System/Volumes/Data/System",
+			"/System/Volumes/Data/System/Volumes",
+			"/Users/me/project",
+			"/System/Volumes/Data/Users/me/project",
+			"/.nofollow/Users/me/project",
+		];
+		for (const dataFolder of stored) {
+			for (const made of [false, true]) {
+				privateTmp.names.clear();
+				if (made) {
+					const [short, scratch] = scratchRoot(dataFolder).split("/").slice(-2);
+					privateTmp.names.set(short, folder(2n, { [scratch]: folder(2n) }));
+				}
+				const why = `the data folder stored as ${dataFolder}, the scratch root ${made ? "made" : "not made"}`;
+				const privates = privateFolders(dataFolder, []);
+				assert.equal(privates.untold, false, why);
+				for (const path of [...holders, ...stored]) assert.equal(lent(path, privates), null, `${why}: ${path} lends nothing`);
+				for (const path of beside) assert.equal(lent(path, privates), path, `${why}: ${path} lends`);
+				assert.equal(lent("/Users/me/to-library", privates), "/System/Library", `${why}: a link to a folder beside them lends it`);
+				await offering(dataFolder, [...holders, ...stored, ...beside])(beside, why);
+			}
+		}
+
+		// pi²'s folders on no data volume: the folders above that hold none of them, so they lend, as does the volume.
+		const elsewhere = privateFolders("/kept/data", [], "/kept/scratch");
+		for (const path of mounted) assert.equal(lent(path, elsewhere), path, `pi²'s folders elsewhere: ${path} lends`);
+		assert.equal(lent("/kept", elsewhere), null, "the folder holding them does not");
+
+		// The data volume comes to hold them within the kept answer's life: it is not given again.
+		const both = offering("/Users/me/data", ["/System", "/System/Volumes", "/Users/me/project"]);
+		dataVolume.names.delete("Users");
+		dataVolume.names.delete("private");
+		await both(["/System", "/System/Volumes", "/Users/me/project"], "not under the data volume's name yet");
+		dataVolume.names.set("Users", users);
+		dataVolume.names.set("private", privateFolder);
+		await both(["/Users/me/project"], "under it now");
+
+		// The identity of a folder above the volume cannot be read: what holds pi²'s folders cannot be told, so nothing lends.
+		refused = "/System/Volumes";
+		assert.equal(privateFolders("/Users/me/data", []).untold, true);
+		await both([], "a folder above the data volume that cannot be read");
+		refused = undefined;
+		clock += OFFERED_MS;
+		await both(["/Users/me/project"], "read again");
+	} finally {
+		Object.assign(fs, disk);
+		syncBuiltinESMExports();
+	}
+	step(
+		"/System and /System/Volumes, which hold pi²'s folders through the data volume mounted there, lend nothing by any name or link, whichever name the data folder is stored by and whether the scratch root is made, to the picker, its kept answer and in a commit; the folders beside them lend still (a disk in memory)",
 	);
 }
 
