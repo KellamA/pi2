@@ -70,10 +70,10 @@ func checkTeams28() async {
         guard let row = session.teams?.visibleProject("p1") else { fail("Teams 28: hand-off update dropped the tree") }
         return row
     }
-    guard let bounded = readHandOffs(handoffs).handoffs, bounded.rows.count == 4 else { fail("Teams 28: missing bounded hand-offs") }
+    guard let bounded = readHandOffs(handoffs).handoffs, bounded.rows.count == 7 else { fail("Teams 28: missing bounded hand-offs") }
     let unreported = bounded.rows[0], blocked = bounded.rows[1], partial = bounded.rows[2], closed = bounded.rows[3]
-    expect(bounded.rows.map(\.id) == ["h10", "h11", "h12", "h9"] && bounded.omitted == 3,
-           "the wire keeps oldest live rows first and recent closures; the omission count is for the whole part")
+    expect(bounded.rows.map(\.id) == ["h10", "h11", "h12", "h9", "h13", "h14", "h15"] && bounded.omitted == 3,
+           "decoding keeps wire order and rejects unattributed titles without changing the wire omission count")
     expect(unreported.state == "open" && blocked.state == "blocked" && closed.state == "done"
            && unreported.createdAt < blocked.createdAt && blocked.createdAt < partial.createdAt
            && unreported.updatedAt > partial.updatedAt, "opening order is separate from update time and report outcome")
@@ -82,23 +82,62 @@ func checkTeams28() async {
     expect(blocked.messages.map(\.kind) == ["report", "report", "ask"]
            && blocked.messages[1].outcome == "blocked" && blocked.messages[1].at == 1765000300000,
            "the last report retains its own outcome and time despite a later ask")
-    expect(bounded.rows.map(\.earlierMessages) == [0, 1, 2, 0]
+    expect(bounded.rows.prefix(4).map(\.earlierMessages) == [0, 1, 2, 0]
            && unreported.thread.count - unreported.messages.count != unreported.earlierMessages
            && partial.thread.count - partial.messages.count != partial.earlierMessages,
            "the supplied earlier count distinguishes a complete view from an incomplete one, regardless of thread ids")
     expect(!unreported.refs.isEmpty && unreported.evidence == nil, "bare references do not supply evidence")
-    guard let evidence = blocked.evidence, evidence.count == 4 else { fail("Teams 28: missing listing evidence") }
-    expect(evidence.map(\.state) == ["done", "open", "in_progress", "unknown"]
-           && evidence.map(\.at) == [1765000250000, nil, 1764800000000, nil],
+    guard let evidence = blocked.evidence, evidence.count == 6 else { fail("Teams 28: missing listing evidence") }
+    expect(evidence.prefix(4).map(\.state) == ["done", "open", "in_progress", "unknown"]
+           && evidence.prefix(4).map(\.at) == [1765000250000, nil, 1764800000000, nil],
            "listing state can disagree with the lead; fresh, undated, stale and unknown evidence stay distinct")
     expect(evidence[0].ref.list == "gh:example/screens" && evidence[0].ref.number == 7
            && evidence[0].pulls.map(\.number) == [11, 12, 13, 14]
            && evidence[0].pulls.map(\.merged) == [true, false, nil, nil]
            && evidence[0].pulls.map(\.checks) == ["passed", "failed", "pending", "unknown"], "PR evidence is structured and independent")
-    let moreOnly = readHandOffs(["rows": [], "omitted": 3]).handoffs
-    expect(moreOnly?.rows.isEmpty == true && moreOnly?.omitted == 3, "an omission-only reading still supplies the engine count")
-    expect(readHandOffs(nil).handoffs == nil && transport.sent.count == sentBeforeHandOffs,
-           "the hand-off part can go away; reading it sends no request")
+
+    // Assert the shared display the board consumes, not a second implementation of the wire-to-text rules.
+    let now = Date(timeIntervalSince1970: 1_765_000_400)
+    let projectNames = Dictionary(uniqueKeysWithValues: tree.map { ($0.id, $0.name) })
+    func reading(_ part: TeamEventRows<HandoffRow>?) -> TeamHandoffReading? {
+        part.flatMap { TeamHandoffReading($0, projectID: "p1", projectNames: projectNames, now: now) }
+    }
+    guard let display = reading(bounded), display.rows.count == 3 else { fail("Teams 28.7: expected three visible hand-offs") }
+    expect(display.rows.map(\.heading) == ["h12 · Orchestrator → Web platform", "h11 · Web platform → Interfaces",
+                                          "h10 · Orchestrator → Web platform"],
+           "newest openings first, with a synthetic top; no closed, foreign or unresolved rows")
+    expect(display.rows.map(\.title) == ["Check the preview", "Review the screen", "Check the manifest"]
+           && display.rows.map(\.from) == ["Orchestrator", "Web platform", "Orchestrator"],
+           "titles stay the sender's words, not words borrowed from the thread")
+    expect(display.rows.map(\.opened) == [1_765_000_190.0, 1_765_000_100, 1_765_000_000].map(Date.init(timeIntervalSince1970:))
+           && display.rows.map(\.blocked) == [false, true, false], "the open age and blocked mark come from the hand-off itself")
+    let reportedAt = Date(timeIntervalSince1970: 1_765_000_300).formatted(.dateTime.hour().minute())
+    let seenAt = Date(timeIntervalSince1970: 1_765_000_250).formatted(.dateTime.hour().minute())
+    let lastReport = "Interfaces reports blocked at \(reportedAt)"
+    expect(display.rows.map(\.report) == [nil, lastReport, "no report yet"]
+           && display.rows.map(\.earlier) == ["2 earlier messages", "1 earlier message", nil],
+           "a later ask doesn't replace the report; only a complete window can say no report yet")
+    expect(display.rows[0].evidence.isEmpty && display.rows[2].evidence.isEmpty && display.rows[1].evidence == [
+        "pi² saw at \(seenAt): example/screens #7 done; PR #11 merged; checks passed; PR #12 not merged; checks failed; PR #13 merge unknown; checks pending; PR #14 merge unknown; checks unknown",
+        "pi² saw this when it was last listed",
+        "pi² saw this when it was last listed",
+        "pi² has no verified listing for this item.",
+        "pi² saw at \(seenAt): Project list #11 in progress",
+        "pi² saw at \(seenAt): Web platform #12 open",
+    ], "listing evidence stays separate from the blocked report; a bare reference supplies nothing")
+
+    let wireRows = handoffs["rows"] as! [[String: Any]]
+    var reportOnly = wireRows[1]
+    reportOnly["evidence"] = nil
+    let beforeEvidence = reading(readHandOffs(["rows": [reportOnly], "omitted": 0]).handoffs)
+    expect(beforeEvidence?.rows.first?.report == lastReport && beforeEvidence?.rows.first?.evidence.isEmpty == true
+           && beforeEvidence?.more == nil, "without evidence the claim is still only the lead's report")
+    let moreOnly = reading(readHandOffs(["rows": Array(wireRows.dropFirst(3)), "omitted": 3]).handoffs)
+    expect(display.more == "and 3 more" && moreOnly?.rows.isEmpty == true && moreOnly?.more == display.more,
+           "filtered and rejected rows do not add to the omissions; the wire count alone can keep the section visible")
+    expect(reading(readHandOffs(["rows": Array(wireRows.dropFirst(3)), "omitted": 0]).handoffs) == nil
+           && reading(readHandOffs(nil).handoffs) == nil && transport.sent.count == sentBeforeHandOffs,
+           "no section for an absent or empty reading; reading it sends no request")
 
     // Without visible teams the lead rows and their selection exclusions both go away, leaving the ordinary rows.
     let ordinary = [30, 21, 40]
@@ -142,5 +181,5 @@ func checkTeams28() async {
     await change(true)
     await change(false, refusal: "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.")
     await change(false)
-    print("pi2-client-check: Teams 28 — tree, names, marks, counts, bounded hand-offs, visibility, and preview request and refusal")
+    print("pi2-client-check: Teams 28 — tree, names, marks, counts, shared hand-off display, visibility, and preview request and refusal")
 }
