@@ -28,7 +28,7 @@ import { type CommandRule, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "
 import { Schedules } from "./schedules.ts";
 import { validateScheduleSettings } from "./selfschedule.ts";
 import { BY_APPROVAL, changedBy, listChange, ruleKey, ruleShown, settingsChanged, settingsLine } from "./settingslog.ts";
-import { ACCESS_LEVELS, type AgentProfile, Agents, Library, type ModelRef } from "./state.ts";
+import { ACCESS_LEVELS, type AgentProfile, Agents, Library, type ModelRef, starterAgents } from "./state.ts";
 import { THINKING_LEVELS } from "./thinkingretry.ts";
 import { inRepository, madeWorktrees } from "./worktrees.ts";
 
@@ -164,6 +164,21 @@ async function takenIds(tx: Tx, doc: { agents: Record<string, AgentProfile>; ret
 		add(queued.copyId);
 	}
 	return taken;
+}
+
+/**
+ * The starters, made in `tx` while the Agents document holds no agent: on a first launch as atlas, forge and scout, and
+ * once every agent was deleted or the list of agents lost, under no id `takenIds` names (#1765). An id a conversation,
+ * a schedule, notes or a record still names, or `agents.delete` retired, may be an earlier agent's whose work is kept:
+ * a starter given it would take that work over. The work is left as it is, naming its id and run as no one, readable
+ * and moved by nothing. Answers the starters made, none while any agent is there.
+ */
+export async function makeStarters(tx: Tx, now: number): Promise<AgentProfile[]> {
+	const doc = await tx.doc(Agents);
+	if (Object.keys(doc.agents).length > 0) return [];
+	const starters = starterAgents(now, await takenIds(tx, doc));
+	for (const agent of starters) doc.agents[agent.id] = agent;
+	return starters;
 }
 
 /**
@@ -481,7 +496,11 @@ export const agentRequests: Record<string, (params: Params, client?: Client) => 
 			// In the delete's own commit: a lead of a team is refused, a member leaves its team (15.3).
 			await checkedIn((feature) => feature.agentDeletingIn?.(tx, id));
 			const doc = await tx.doc(Agents);
+			const template = doc.agents[id]?.projectId === undefined;
 			delete doc.agents[id];
+			// Again in the commit (#1765): two deletes at once each saw another template left, and a list with no agent has the
+			// starters made again at the next start.
+			if (template && !Object.values(doc.agents).some((agent) => agent.projectId === undefined)) throw new Error("Keep at least one agent");
 			for (const other of Object.values(doc.agents)) other.delegates = other.delegates.filter((d) => d !== id);
 			// Retired in the same commit (#1765): its conversations, schedules and notes keep naming it, and a new agent made by
 			// the same name must not take them over.

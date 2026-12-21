@@ -15,7 +15,7 @@ import { createBackup, restoreBackup } from "../src/backup.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { agents, setAgents } from "../src/indexes.ts";
-import { agentRequests, wireAgentRequests } from "../src/agentrequests.ts";
+import { agentRequests, makeStarters, wireAgentRequests } from "../src/agentrequests.ts";
 import { Memory } from "../src/knowledge.ts";
 import { Projects } from "../src/projects.ts";
 import { Schedules } from "../src/schedules.ts";
@@ -864,6 +864,90 @@ test("a new template never takes an id deleted or still named; an edit keeps its
 	await remove("helper-3");
 	assert.equal(await save({ name: "Helper" }), "helper-4");
 	assert.deepEqual(await retired(), [helper, replacement, copies[0], "helper-3"]);
+});
+
+// #1765: the starters as the engine makes them while no agent is there (`makeStarters`), on a real database.
+test("starters made again once every agent is deleted or the list lost never take an id retired or still named; a first launch's keep theirs", async (t) => {
+	const f = await fixture(t);
+	f.wire();
+	const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+	const made = () => f.commit(async (tx) => plain((await makeStarters(tx, 7)).map(({ id, delegates }) => [id, delegates])));
+	const stored = () => f.commit(async (tx) => plain(await tx.doc(Agents)));
+	const kept = () => f.commit(async (tx) => plain([(await tx.doc(Library)).conversations, (await tx.doc(Schedules)).schedules] as const));
+	const save = async (agent: Record<string, unknown>) => {
+		const { id } = await agentRequests["agents.save"]!({ agent }) as { id: string };
+		await f.refresh();
+		return id;
+	};
+	const remove = async (id: string) => { await agentRequests["agents.delete"]!({ id }); await f.refresh(); };
+	const conversation = (agentId: string, extra: Partial<Meta> = {}): Meta => ({ title: "Old", createdAt: 1_000, updatedAt: 1_000, access: "ask", agentId, ...extra });
+	const schedule = (id: string, agentId: string) => ({
+		id, title: "Old", agentId, prompt: "Go", repeat: { kind: "daily" as const, hour: 9, minute: 0 }, enabled: false,
+		nextRunAt: null, lastRunAt: null, lastConversationId: null, pending: null, createdAt: 1_000,
+	});
+	const idsOf = (taken: string[]) => starterAgents(5, new Set(taken)).map(({ id, delegates }) => [id, delegates]);
+	assert.deepEqual(idsOf([]), [["atlas", ["scout", "forge"]], ["forge", []], ["scout", []]]);
+	assert.deepEqual(idsOf(["forge", "forge-2"]), [["atlas", ["scout", "forge-3"]], ["forge-3", []], ["scout", []]]);
+
+	// While any agent is there, nothing is made or changed.
+	const before = await stored();
+	assert.deepEqual(await made(), []);
+	assert.deepEqual(await stored(), before);
+
+	// A first launch, no list and nothing naming a starter's id: their own ids, once. An edit keeps its id.
+	await f.dropAgents();
+	assert.deepEqual(await made(), [["atlas", ["scout", "forge"]], ["forge", []], ["scout", []]]);
+	await f.refresh();
+	const first = agents["atlas"]!.incarnation!;
+	assert.ok(uuid.test(first));
+	assert.deepEqual(await made(), [], "made once");
+	assert.equal(await save({ id: "atlas", name: "Atlas", description: "Edited" }), "atlas");
+	assert.equal(agents["atlas"]!.description, "Edited");
+
+	// Atlas's conversation and Forge's schedule, then every template deleted. Two deletes at once of the last two each
+	// see another left; the commit keeps one.
+	await f.commit(async (tx) => {
+		(await tx.doc(Library)).conversations["7"] = conversation("atlas");
+		(await tx.doc(Schedules)).schedules["s-forge"] = schedule("s-forge", "forge");
+	});
+	const work = await kept();
+	await remove("atlas");
+	const race = await Promise.allSettled([remove("forge"), remove("scout")]);
+	await f.refresh();
+	const refused = race.filter((outcome) => outcome.status === "rejected");
+	assert.equal(refused.length, 1);
+	assert.match(String((refused[0] as PromiseRejectedResult).reason), /Keep at least one agent/);
+	const [last] = Object.keys(agents);
+	assert.deepEqual([Object.keys(agents).length, (await stored()).retired], [1, ["atlas", last === "forge" ? "scout" : "forge"]]);
+	// The last gone too and retired, as two deletes at once could leave the list before that check: the starters made at
+	// the next start take none of the ids retired, and the work stays as it was, naming its own id, readable, run as no one.
+	await f.commit(async (tx) => {
+		const doc = await tx.doc(Agents);
+		delete doc.agents[last!];
+		doc.retired!.push(last!);
+	});
+	assert.deepEqual(await made(), [["atlas-2", ["scout-2", "forge-2"]], ["forge-2", []], ["scout-2", []]]);
+	await f.refresh();
+	assert.deepEqual(await kept(), work, "no conversation or schedule is moved, started or held");
+	assert.equal(agentOf(work[0]["7"], agents), undefined);
+	assert.equal(agents[scheduleRunsAs(work[1]["s-forge"]!, agents, () => false)], undefined);
+	assert.notEqual(agents["atlas-2"]!.incarnation, first);
+
+	// The list lost, its record of retired ids with it: what is kept still names ids no record now accounts for, a
+	// deleted conversation and notes too, and each is passed by. An id nothing names any more is free: nothing kept is
+	// taken over by it.
+	await f.commit(async (tx) => {
+		(await tx.doc(Library)).conversations["8"] = conversation("atlas-2", { deleted: true });
+		(await tx.doc(Memory)).agents["forge-2"] = { enabled: true, notes: [], next: 1 };
+	});
+	const named = await kept();
+	await f.dropAgents();
+	assert.deepEqual(await made(), [["atlas-3", ["scout", "forge-3"]], ["forge-3", []], ["scout", []]]);
+	await f.refresh();
+	assert.deepEqual(await kept(), named);
+	assert.deepEqual([agentOf(named[0]["7"], agents), agentOf(named[0]["8"], agents)], [undefined, undefined]);
+	assert.equal(await save({ id: "atlas-3", name: "Atlas", description: "Edited" }), "atlas-3", "an edit keeps its id");
+	assert.equal(await save({ name: "Helper" }), "helper", "a new template's name nothing names keeps its slug");
 });
 
 test("a profile that carries another agent's incarnation, which carrying over no longer makes, is given its own as it first records anything", async (t) => {
