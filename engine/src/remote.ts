@@ -185,7 +185,7 @@ let stops: number[] = [];
 const waiters = new Set<{ resolve: (hello: { addresses: string[] }) => void }>();
 let saidMissing = false;
 
-type Session = { id: string; device: string; path: Exclude<DevicePath, "mailbox">; since: number; client: Client; closed: boolean; limit?: ReturnType<typeof setTimeout>; teamsLine?: string };
+type Session = { id: string; device: string; path: Exclude<DevicePath, "mailbox">; since: number; client: Client; closed: boolean; limit?: ReturnType<typeof setTimeout>; teamsLine?: string; resumes?: number };
 const sessions = new Map<string, Session>();
 let wakeView: WakeViews | undefined;
 
@@ -702,6 +702,7 @@ export const helperRequests: Record<string, (current: Helper, params: Params) =>
 			session = resuming;
 			session.path = attached.path;
 			bound(session);
+			teamsAgain(session, current);
 		} else {
 			session = openSession(attached.device, attached.path);
 			// The greeting goes once pi² Remote has the session's id, which this answer gives it: after the answer.
@@ -891,6 +892,42 @@ function openSession(device: Device, path: Session["path"]): Session {
 	clients.add(session.client);
 	bound(session);
 	return session;
+}
+
+/**
+ * A resumed session's `teams` line, sent again once pi² Remote has the attach's answer (#1730). A resume has no greeting,
+ * and the phone's client takes teams only from a line of the connection it is on (iphone-app.md 35.1): without this, a
+ * session that came back after the phone showed its kept copy heard nothing of teams until they changed, since a session
+ * is not sent a line equal to the last one it was sent. Nothing kept is sent again: the record of that last line goes,
+ * and the line is made now, through `forDevice` as every teams line, with today's masks and the device's views, from
+ * the device views published (`wakeView`), as each change sends them, or else from `teams.list`'s read for this session.
+ * Sent only while the session is still this resume's: not ended or resumed again, its device still paired, not suspended
+ * and remote access on, on the same pi² Remote; and after a read, only if no teams line reached it meanwhile, which
+ * would be newer than the read. With the device views published, the session is sent their `wakes` event too, as
+ * `wakesForDevice` makes it of them: the phone forgets its lead wake counts at every connection as it forgets teams
+ * (`EngineSession.connect`), and a `wakes` line is sent only when it changes. Without the views a device has no lead
+ * wake counts to be sent (`wakesForDevice`), so nothing of wakes is owed.
+ */
+function teamsAgain(session: Session, current: Helper): void {
+	const resume = session.resumes = (session.resumes ?? 0) + 1;
+	const still = () => !session.closed && sessions.get(session.id) === session && session.resumes === resume &&
+		!stopping && helper === current && !current.stopping && deviceHolds(session.device) === null;
+	// After the answer, as a new session's greeting: the answer is written once the handler's promise settles.
+	setImmediate(() => {
+		if (!still()) return;
+		session.teamsLine = undefined;
+		if (wakeView !== undefined) {
+			send(session.client, wakeView.socket);
+			send(session.client, wakeView.wakes);
+			return;
+		}
+		const read = handlers["teams.list"];
+		if (read === undefined) return;
+		read({}, session.client).then((content) => {
+			const fields = recordOf(content);
+			if (fields !== undefined && still() && session.teamsLine === undefined) send(session.client, { ...fields, event: "teams" });
+		}, (error: unknown) => log("remote: a resumed session's teams could not be read:", error instanceof Error ? error.message : error));
+	});
 }
 
 /** Ends a session at once: its connection goes as an app's does when it quits, and pi² Remote is told. */
