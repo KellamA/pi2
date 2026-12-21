@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { inspect } from "node:util";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, defineTask, Harness, ToolTask, type Tx } from "@earendil-works/pi-durable";
@@ -29,7 +30,7 @@ import { type Call, checkWorkTransition, type PullAction, Work, type WorkItem, w
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 import { editedIssueBody, filingOf, pullOf, REPOSITORY_HAS_LIST, setRepositoryIn } from "../src/github.ts";
 import { deviceRequestRefusal } from "../src/remote.ts";
-import { Needs, type NeedsDoc } from "../src/needs.ts";
+import { GONE, Needs, type NeedsDoc } from "../src/needs.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-github-"));
 // The stand-in's folder, inside one of its own, so that the exit can take it away whole before removing it (#707, #1701).
@@ -276,8 +277,65 @@ const offline = async (edit: (harness: Harness) => Promise<void>) => {
 	client = await Client.connect(engine, home);
 };
 
+/** An error's first line, or a thrown value that is not an error, said. */
+const firstLine = (error: unknown) => (error instanceof Error ? error.message : String(error)).split("\n")[0];
+/**
+ * Runs `cleanup` after the test's body, which threw `failure.error` or, with no `failure`, passed; then throws what
+ * failed. A cleanup that failed after the body had failed used to be thrown in its place, hiding the body's error and its
+ * stack (#1726): then both are thrown together, the body's first, each the object that was thrown, with its own stack. A
+ * failure of only one of them is thrown as it was, the very object, and nothing is thrown when neither failed.
+ */
+async function settle(failure: { error: unknown } | undefined, cleanup: () => Promise<void>): Promise<void> {
+	try {
+		await cleanup();
+	} catch (cleanupError) {
+		if (failure === undefined) throw cleanupError;
+		throw new AggregateError([failure.error, cleanupError], `The test failed (${firstLine(failure.error)}), and then its cleanup failed too (${firstLine(cleanupError)}). Both errors follow, the test's first (#1726).`);
+	}
+	if (failure !== undefined) throw failure.error;
+}
+
 let passed = false;
+/** What the test's body threw, kept for `settle`, so that a cleanup failing after it cannot hide it (#1726). */
+let failure: { error: unknown } | undefined;
 try {
+	// ---- The test's body failing, its cleanup failing, both or neither (#1726): each failure is thrown, and with its stack,
+	// never one in place of the other. Neither starts anything or waits for anything.
+	{
+		const body = new Error("the body's check\nwith a second line"), cleanup = new Error("the cleanup's wait");
+		const stacks = [body.stack!, cleanup.stack!];
+		let cleanups = 0;
+		const fine = async () => { cleanups++; };
+		const fails = async () => { cleanups++; throw cleanup; };
+		const thrown = async (run: Promise<void>) => {
+			try {
+				await run;
+			} catch (error) {
+				return { error };
+			}
+			return undefined;
+		};
+		assert.equal(await thrown(settle(undefined, fine)), undefined, "neither failed: nothing thrown");
+		assert.equal((await thrown(settle({ error: body }, fine)))?.error, body, "the body alone failed: its own error");
+		assert.equal((await thrown(settle(undefined, fails)))?.error, cleanup, "the cleanup alone failed: its own error");
+		const both = (await thrown(settle({ error: body }, fails)))?.error;
+		assert.ok(both instanceof AggregateError, "both failed: both thrown");
+		assert.equal(both.errors.length, 2);
+		assert.equal(both.errors[0], body, "the body's error first");
+		assert.equal(both.errors[1], cleanup, "then the cleanup's");
+		assert.equal(both.message, "The test failed (the body's check), and then its cleanup failed too (the cleanup's wait). Both errors follow, the test's first (#1726).");
+		assert.deepEqual([body.stack, cleanup.stack], stacks, "each stack as it was");
+		// As Node shows a failure that ends the test: every line of both stacks, the body's before the cleanup's.
+		const shown = inspect(both);
+		for (const stack of stacks) for (const line of stack.split("\n")) assert.ok(shown.includes(line.trim()), `shown: ${line}`);
+		assert.ok(shown.indexOf("Error: the body's check") < shown.indexOf("Error: the cleanup's wait"), shown);
+		const plain = (await thrown(settle({ error: "not an error" }, fails)))?.error;
+		assert.ok(plain instanceof AggregateError);
+		assert.deepEqual([plain.errors[0], plain.errors[1] === cleanup], ["not an error", true], "a thrown value that is no error is kept too");
+		assert.equal(cleanups, 5, "the cleanup ran each time");
+	}
+	step("a cleanup that fails after the test failed hides neither failure, each kept whole with its stack; one failure alone is thrown as it was, and none when neither failed (#1726)");
+
 	// ---- A run of the stand-in ends by a file of its own, never by a process id (#1701): a stand-in of its own, run by
 	// this test as the engine runs gh, through its own child handles, which are never signalled.
 	{
@@ -2828,8 +2886,15 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			const card = await client.until("Drift C's limit card", () => cards()[0]);
 			logged = calls().length;
 			const answer = await atRead(client.call("needs.answer", { id: card.id, answer: { kind: "limit", start: true } }), "Start Anyway");
-			outcomes.anyway = { answer, x: shown(xName, anyway), y: shown(yName, anyway), writes: issueWrites(logged).length, subChats: subChats() };
-			expected.anyway = { answer: PERMISSION_CHANGED, x: untouched, y: null, writes: 0, subChats: 0 };
+			// Moved after the card's commit, which took the card as allowed: the claim's commit refuses, so the card is gone, not
+			// left waiting to be started or left as when the list changed before that commit (below), and Leave It finds nothing.
+			// Drift D, whose list has example/drift-x now, shows the issue unheld.
+			const writes = issueWrites(logged).length;
+			const cardNow = cards().some((item: any) => item.id === card.id) ? "waiting" : "gone";
+			const leave = await client.call("needs.answer", { id: card.id, answer: { kind: "limit", start: false } }).then(() => "left", (error: Error) => error.message);
+			const { state: onDState, takenBy: onDHolder } = (await client.call("github.show", { projectId: dId, number: anyway })).item;
+			outcomes.anyway = { answer, card: cardNow, leave, x: shown(xName, anyway), y: shown(yName, anyway), onD: { state: onDState, takenBy: onDHolder }, writes, subChats: subChats() };
+			expected.anyway = { answer: PERMISSION_CHANGED, card: "gone", leave: GONE, x: untouched, y: null, onD: { state: "open", takenBy: null }, writes: 0, subChats: 0 };
 			await client.call("projects.set", { id: cId, settings: { limits: { dailySpend: null } } });
 			await back();
 
@@ -2837,8 +2902,16 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 			await offline(async (harness) => {
 				const conversations = Object.values((await harness.snapshot(Library, context))?.conversations ?? {});
 				assert.deepEqual(conversations.filter((meta) => meta.parent === cLead).length, 0, "no sub-chat was ever made");
+				const needs = await harness.snapshot(Needs, context);
+				assert.equal([...Object.values(needs?.items ?? {}), ...Object.values(needs?.registeredItems ?? {})].some((need) => need.id === card.id), false, "the late Start Anyway's card is not kept");
+				const lines = ((await harness.snapshot(Projects, context))?.news[cId] ?? []).filter((item) => item.kind === "limit" && (item.ref === card.id || item.ref === String(anyway))).map((item) => item.text);
+				assert.match(lines[0] ?? "", /^Start with Drifter held: /);
+				assert.deepEqual(lines.slice(1), [
+					`The person allowed work #${anyway} to start with Drifter; it starts once it is claimed on GitHub.`,
+					`Work #${anyway} could not start with Drifter after all: ${PERMISSION_CHANGED}`,
+				], "the card taken as allowed, then the start refused after all");
 			});
-			step("the person's assignment and Start Anyway, the project moved to another repository and its old one attached by another meanwhile: refused with the permission changed at the claim, or once claimed at the start, letting go of its own claim; nothing posted on the other list and no sub-chat (#1694)");
+			step("the person's assignment and Start Anyway, the project moved to another repository and its old one attached by another meanwhile: refused with the permission changed at the claim, or once claimed at the start, letting go of its own claim; nothing posted on the other list and no sub-chat; Start Anyway's card, taken in its commit before the move, gone, with nothing left to leave (#1694)");
 
 			// Start Anyway on a card the limit held back while Drift C listed example/drift-x, answered only once Drift C has
 			// moved to example/drift-y, which has an issue of the same number (#1694). Not a move during the answer, as above:
@@ -2856,17 +2929,17 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				assert.equal(twinN, heldN, "one number on both repositories");
 				await client.call("projects.set", { id: cId, settings: { limits: { planShare: null, dailySpend: 0.01 } } });
 				refusal(await client.work(cLead, "assign", { id: heldN, agent: "Drifter" }), /^Not started: the project has spent \$/);
-				const card = await client.until("Drift C's card for drift-x's issue", () => cards().find((item: any) => item.start?.work === heldN));
+				let card = await client.until("Drift C's card for drift-x's issue", () => cards().find((item: any) => item.start?.work === heldN));
 				assert.deepEqual([shown(xName, heldN), shown(yName, heldN), subChats()], [untouched, untouched, 0], "nothing claimed or started before the move");
 				assert.deepEqual((await attachOf(cId, yName)).repository, { owner: "example", name: "drift-y" }, "Drift C moved before the card is answered");
 				await boundTo(cId, yName);
 				assert.equal(cards().find((item: any) => item.id === card.id)?.start.title, "Held on drift-x", "the card still waits, for drift-x's issue");
 				const startChanged = "The list changed while this was being started. Look at it again.";
 				const twin = { title: "Same number on drift-y", state: "open", takenBy: null };
-				/** Start Anyway on the card, and what is left of it live: the answer, the card, both issues, what was written and the sub-chats. */
-				const anyway = async () => {
+				/** Start Anyway on the card (Leave It with `start` false), and what is left of it live: the answer, the card, both issues, what was written and the sub-chats. */
+				const anyway = async (start = true) => {
 					const since = calls().length;
-					const answer = await client.call("needs.answer", { id: card.id, answer: { kind: "limit", start: true } }).then((result: unknown) => ({ result }), (error: Error) => ({ refused: error.message }));
+					const answer = await client.call("needs.answer", { id: card.id, answer: { kind: "limit", start } }).then((result: unknown) => ({ result }), (error: Error) => ({ refused: error.message }));
 					const { title, state, takenBy } = (await client.call("github.show", { projectId: cId, number: heldN })).item;
 					return {
 						answer, card: cards().some((item: any) => item.id === card.id) ? "waiting" : "gone", x: shown(xName, heldN), y: shown(yName, heldN),
@@ -2897,9 +2970,15 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				// Answered on drift-y: refused in the card's commit, which is not made.
 				assert.deepEqual(await anyway(), { answer: { refused: startChanged }, card: "waiting", x: untouched, y: untouched, shownItem: twin, writes: [], subChats: 0 },
 					"refused as a list that changed, the card left waiting, nothing claimed or started on drift-y's issue of the same number");
+				// Still the person's to leave, unlike the card a list changed after its commit took (above): Leave It drops it, with
+				// nothing claimed or started on either issue. The item is held again on drift-x for what follows.
+				assert.deepEqual(await anyway(false), { answer: { result: {} }, card: "gone", x: untouched, y: untouched, shownItem: twin, writes: [], subChats: 0 },
+					"left on drift-y: dropped, nothing claimed or started");
 				// Back on drift-x, the card held before its list was kept, which names none: refused the same way.
 				assert.deepEqual((await attachOf(cId, xName)).repository, { owner: "example", name: "drift-x" });
 				await boundTo(cId, xName);
+				refusal(await client.work(cLead, "assign", { id: heldN, agent: "Drifter" }), /^Not started: the project has spent \$/);
+				card = await client.until("Drift C's card again, on drift-x", () => cards().find((item: any) => item.start?.work === heldN));
 				assert.deepEqual(await storedThen((start) => void delete start.list), keptOnX, "the card kept as it was held, and no sub-chat stored");
 				const onX = { title: "Held on drift-x", state: "open", takenBy: null };
 				assert.deepEqual(await anyway(), { answer: { refused: startChanged }, card: "waiting", x: untouched, y: untouched, shownItem: onX, writes: [], subChats: 0 },
@@ -2921,7 +3000,7 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 				await client.until("the sub-chat answered", () => !client.conversations.get(child.id)?.state.busy && client.conversations.get(child.id)?.items.some((item: any) => item.kind === "assistant") || undefined);
 				assert.deepEqual(shown(yName, heldN), untouched, "drift-y's issue of the same number untouched throughout");
 				await client.call("projects.set", { id: cId, settings: { limits: { dailySpend: null } } });
-				step("Start Anyway on an assignment's card held back on one repository: answered once the project lists another with an issue of the same number, or with no list on the card, refused as a list that changed in the card's commit, the card left waiting, nothing claimed, posted or started; on its own list, in any case, it starts there (#1694)");
+				step("Start Anyway on an assignment's card held back on one repository: answered once the project lists another with an issue of the same number, or with no list on the card, refused as a list that changed in the card's commit, the card left waiting, still the person's to leave, nothing claimed, posted or started; on its own list, in any case, it starts there (#1694)");
 			}
 		}
 		for (const id of made) if (!deleted.includes(id)) await client.call("projects.archive", { id });
@@ -8937,18 +9016,22 @@ FEATURES.push((_host, engine) => ({ start: async () => {
 		else process.env.PI2_GH = previousGh;
 	}
 	passed = true;
+} catch (error) {
+	failure = { error };
 } finally {
-	client.close();
-	await stop(engine);
-	// A `gh` the engine started a moment before it stopped outlives it, as the real one would, and writes its line to
-	// the stand-in's log as it ends: into the folder the exit removes, which failed once in CI with "directory not empty"
-	// (#707). So the test ends once every run has said it ended, by its own file: a process id may be another process's
-	// by then, and a wait on one once never ended (#1694, #1701). A run still held ends where it is; in a test that
-	// passed none should be, and one that was fails it.
-	writeFileSync(join(runs, "closing"), "");
-	const unfinished = () => [...runsIn(runs)].filter(([, how]) => how === undefined).map(([name]) => name);
-	await until("every gh the engines started to have ended", () => unfinished().length === 0).catch((error: Error) => {
-		throw new Error(`${error.message} (still running: ${unfinished().join(", ")})`);
+	await settle(failure, async () => {
+		client.close();
+		await stop(engine);
+		// A `gh` the engine started a moment before it stopped outlives it, as the real one would, and writes its line to
+		// the stand-in's log as it ends: into the folder the exit removes, which failed once in CI with "directory not empty"
+		// (#707). So the test ends once every run has said it ended, by its own file: a process id may be another process's
+		// by then, and a wait on one once never ended (#1694, #1701). A run still held ends where it is; in a test that
+		// passed none should be, and one that was fails it.
+		writeFileSync(join(runs, "closing"), "");
+		const unfinished = () => [...runsIn(runs)].filter(([, how]) => how === undefined).map(([name]) => name);
+		await until("every gh the engines started to have ended", () => unfinished().length === 0).catch((error: Error) => {
+			throw new Error(`${error.message} (still running: ${unfinished().join(", ")})`);
+		});
+		if (passed) assert.deepEqual([...runsIn(runs)].filter(([, how]) => how === "closing").map(([name]) => name), [], "runs of gh still held when the test ended");
 	});
-	if (passed) assert.deepEqual([...runsIn(runs)].filter(([, how]) => how === "closing").map(([name]) => name), [], "runs of gh still held when the test ended");
 }

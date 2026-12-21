@@ -53,12 +53,12 @@ export function localMidnight(now: number): number {
 	return +day.setHours(24, 0, 0, 0);
 }
 
-async function readings(tx: Tx, project: Project, model: ModelRef | null | undefined): Promise<{ breaches: Breach[]; missing: boolean }> {
+async function readings(tx: Tx, project: Project, model: ModelRef | null | undefined): Promise<{ breaches: Breach[]; missing: boolean; view?: ProviderLimits }> {
 	const max = project.settings.limits.dailySpend;
 	const used = max === null ? 0 : await spentToday(tx, project.id);
 	const now = Date.now();
 	const view = project.settings.limits.planShare === null || model == null ? undefined : host?.features.find((feature) => feature.planLimits !== undefined)?.planLimits?.().find((plan) => plan.id === model.provider);
-	const result = planBreaches(project.settings.limits.planShare, view, now);
+	const result = { ...planBreaches(project.settings.limits.planShare, view, now), view };
 	if (max !== null && used >= max) result.breaches.push({
 		limit: "dailySpend", provider: null, window: null, used, max, resetsAt: localMidnight(now),
 		reason: `the project has spent $${used.toFixed(2)} today, reaching its daily limit of $${max.toFixed(2)}`,
@@ -184,13 +184,33 @@ export async function holdLimitConfirmation(start: Start, confirm: string | unde
 	}
 }
 
-/** What holds a wake for this receiving conversation, even with passLimits on. This never puts a card. */
-export async function wakePastLimit(tx: Tx, projectId: string, conversationId: number): Promise<LimitReading | null> {
+/** The limits past for a wake of this receiving conversation, judged on its own model. */
+async function wakeReadings(tx: Tx, projectId: string, conversationId: number): Promise<Awaited<ReturnType<typeof readings>> | null> {
 	const project = (await tx.doc(Projects)).projects[projectId];
 	if (project === undefined || project.deletedAt !== undefined || (project.settings.limits.planShare === null && project.settings.limits.dailySpend === null)) return null;
 	const model = host?.features.some((feature) => feature.planLimits !== undefined) ? (await tx.doc(AgentDoc, conversationId as unknown as ConversationId)).model : undefined;
-	const first = (await readings(tx, project, model)).breaches[0];
+	return readings(tx, project, model);
+}
+
+/** What holds a wake for this receiving conversation, even with passLimits on. This never puts a card. */
+export async function wakePastLimit(tx: Tx, projectId: string, conversationId: number): Promise<LimitReading | null> {
+	const first = (await wakeReadings(tx, projectId, conversationId))?.breaches[0];
 	return first === undefined ? null : { ...first, id: randomUUID() };
+}
+
+/**
+ * Which kinds of limit hold this receiving conversation's wakes, for words its own agent reads (#1713): for a plan, the
+ * subscription's name as `sub_chats` gives it, or null; never a reading, a cost or an account.
+ */
+export type WakeLimit = { limit: "planShare"; subscription: string | null } | { limit: "dailySpend" };
+
+export async function wakeLimitsPast(tx: Tx, projectId: string, conversationId: number): Promise<WakeLimit[]> {
+	const past = await wakeReadings(tx, projectId, conversationId);
+	if (past === null) return [];
+	const kinds: WakeLimit[] = [];
+	if (past.breaches.some((breach) => breach.limit === "planShare")) kinds.push({ limit: "planShare", subscription: past.view?.name ? subscriptionWords(past.view) : null });
+	if (past.breaches.some((breach) => breach.limit === "dailySpend")) kinds.push({ limit: "dailySpend" });
+	return kinds;
 }
 
 export async function reportPastLimit(tx: Tx, projectId: string, conversationId: number): Promise<boolean> {
