@@ -88,7 +88,11 @@ export type RefreshResult = { at: number; providers: ProviderRefresh[] };
 const MAX_REFRESH_ADDITIONS = 500;
 const ENDPOINT_CHANGED = "The endpoint changed while pi² was asking for its models.";
 const ENDPOINT_KEY_UNCONFIRMED = "pi² could not save this endpoint's key. Save the endpoint with its key again.";
+const ENDPOINT_KEY_CHANGING = "This endpoint's key is being changed. Try again once it is saved.";
+const ENDPOINT_GONE = "This endpoint is no longer in Settings › Providers. Choose another model.";
 const ENDPOINT_SAVE_WAIT_MS = 20_000;
+/** Every id pi² has given an endpoint, since the first version: `custom-` and the slug of its name, with `-2` and on. */
+const ENDPOINT_ID = /^custom-[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 function saveModelsFile(path: string, value: unknown): void {
 	const temporary = `${path}.new`;
@@ -660,28 +664,121 @@ function demoPictureServer(): string | undefined {
 /** Sent as the key to an endpoint that was saved without one. */
 const KEYLESS = "no-key";
 
-function endpointProvider(config: EndpointConfig): Provider {
+/** The context size of an endpoint's model that neither the person nor its server gave. */
+const ENDPOINT_CONTEXT = 128_000;
+
+/**
+ * A token count an endpoint's model can be given, by the person or its server: a whole number from 1, as a model added
+ * by hand takes (`addModel`), up to the largest whole number JavaScript holds exactly, so that it stays the same number
+ * through JSON and every sum made of it.
+ */
+function endpointTokens(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+}
+
+const ENDPOINT_TOKENS_RANGE = `from 1 to ${Number.MAX_SAFE_INTEGER.toLocaleString("en-US")}`;
+
+type EndpointChoice = Pick<EndpointModel, "id" | "name" | "contextWindow" | "reasoning" | "vision">;
+
+/**
+ * The settings of an endpoint's model as `endpoints.save` was given them, or why they cannot be saved. A setting left
+ * out (or null) is left out, so the model takes the default: 128,000 tokens of context, no pictures and no thinking.
+ * An explicit `false` is kept as it was given. Pictures in particular are off unless turned on, since the Mac app sends
+ * `vision` only when the box is ticked. A blank id is skipped, as before; anything else malformed is refused.
+ */
+function endpointChoices(raw: unknown): EndpointChoice[] {
+	if (!Array.isArray(raw)) throw new Error("Add at least one model");
+	const chosen: EndpointChoice[] = [];
+	for (const entry of raw) {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw new Error("Each of the endpoint's models needs its id, as the server names it");
+		const given = entry as Record<string, unknown>;
+		if (typeof given.id !== "string") throw new Error("Each of the endpoint's models needs its id, as the server names it");
+		const id = given.id.trim();
+		if (id === "") continue;
+		if (chosen.some((model) => model.id === id)) throw new Error(`The model ${id} is listed twice`);
+		const model: EndpointChoice = { id };
+		if (given.name != null) {
+			if (typeof given.name !== "string") throw new Error(`The name of ${id} must be text`);
+			if (given.name.trim() !== "") model.name = given.name.trim();
+		}
+		if (given.contextWindow != null) {
+			const contextWindow = endpointTokens(given.contextWindow);
+			if (contextWindow === undefined) throw new Error(`The context size of ${id} must be a whole number of tokens, ${ENDPOINT_TOKENS_RANGE}`);
+			model.contextWindow = contextWindow;
+		}
+		for (const [setting, what] of [["reasoning", "Thinking"], ["vision", "Seeing pictures"]] as const) {
+			const value = given[setting];
+			if (value == null) continue;
+			if (typeof value !== "boolean") throw new Error(`${what} for ${id} must be on or off (true or false)`);
+			model[setting] = value;
+		}
+		chosen.push(model);
+	}
+	if (chosen.length === 0) throw new Error("Add at least one model");
+	return chosen;
+}
+
+/**
+ * A stored endpoint as it can be used, or undefined for one that cannot be offered at all. The file may have been edited
+ * by hand or written by an older version: a setting that cannot be used is dropped, so the model takes the default, and
+ * a model without an id, or a second entry for one id, is left out. The Mac app and the phone then read only these.
+ */
+function storedEndpoint(value: unknown): EndpointConfig | undefined {
+	const config = value as Partial<Record<keyof EndpointConfig, unknown>> | null;
+	if (typeof config !== "object" || config === null || typeof config.id !== "string" || config.id === "" || typeof config.name !== "string"
+		|| typeof config.baseUrl !== "string" || !ENDPOINT_APIS.includes(config.api as EndpointApi) || !Array.isArray(config.models)) return undefined;
+	const models: EndpointModel[] = [];
+	for (const entry of config.models as unknown[]) {
+		const m = entry as Partial<Record<keyof EndpointModel, unknown>> | null;
+		if (typeof m !== "object" || m === null || typeof m.id !== "string" || m.id === "" || models.some((model) => model.id === m.id)) continue;
+		const contextWindow = endpointTokens(m.contextWindow), maxTokens = endpointTokens(m.maxTokens);
+		models.push({
+			id: m.id,
+			...(typeof m.name === "string" && m.name !== "" ? { name: m.name } : {}),
+			...(contextWindow !== undefined ? { contextWindow } : {}),
+			...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
+			...(typeof m.vision === "boolean" ? { vision: m.vision } : {}),
+			...(maxTokens !== undefined ? { maxTokens } : {}),
+			...(Array.isArray(m.thinkingLevels) ? { thinkingLevels: m.thinkingLevels.filter((level): level is string => (THINKING_LEVELS as readonly unknown[]).includes(level)) } : {}),
+			...(m.found === "refresh" ? { found: "refresh" as const } : {}),
+			...(m.new === true ? { new: true as const } : {}),
+			...(m.unlisted === true ? { unlisted: true as const } : {}),
+		});
+	}
+	return {
+		id: config.id, name: config.name, baseUrl: config.baseUrl, api: config.api as EndpointApi, models,
+		...(config.keyUnconfirmed === true ? { keyUnconfirmed: true as const } : {}),
+	};
+}
+
+/** The key and address a request to an endpoint goes with, read together, or a refusal thrown (`Providers.#endpointAuth`). */
+type EndpointAuth = (id: string, signal: AbortSignal) => Promise<{ apiKey: string; baseUrl: string }>;
+
+function endpointProvider(config: EndpointConfig, owned: EndpointAuth): Provider {
 	const api = { "openai-completions": openAICompletionsApi, "openai-responses": openAIResponsesApi, "anthropic-messages": anthropicMessagesApi }[config.api]();
 	const models = config.models.map((m) => {
-		const contextWindow = m.contextWindow ?? 128_000;
-		const reasoning = m.reasoning ?? false;
+		const contextWindow = endpointTokens(m.contextWindow) ?? ENDPOINT_CONTEXT;
+		const reasoning = m.reasoning === true;
+		// Levels that leave nothing but Off say nothing a model marked as thinking can use, so the API's own default stands.
+		const levels = reasoning && Array.isArray(m.thinkingLevels) && m.thinkingLevels.some((level) => level !== "off") ? m.thinkingLevels : undefined;
 		return {
 			id: m.id,
-			name: m.name ?? m.id,
+			name: typeof m.name === "string" && m.name !== "" ? m.name : m.id,
 			api: config.api,
 			provider: config.id,
 			baseUrl: config.baseUrl,
 			reasoning,
-			...(reasoning && m.thinkingLevels !== undefined ? { thinkingLevelMap: thinkingMap(undefined, m.thinkingLevels) } : {}),
+			...(levels !== undefined ? { thinkingLevelMap: thinkingMap(undefined, levels) } : {}),
 			// Pictures are only sent to a model the person or the server marked as seeing them.
 			input: m.vision === true ? ["text", "image"] : ["text"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow,
-			maxTokens: Math.min(contextWindow, m.maxTokens ?? Math.min(16_384, Math.floor(contextWindow / 4))),
+			// At least one token of answer, even in the smallest context a person can give.
+			maxTokens: Math.min(contextWindow, endpointTokens(m.maxTokens) ?? Math.max(1, Math.min(16_384, Math.floor(contextWindow / 4)))),
 			// Local and self-hosted servers rarely know the newer OpenAI request fields, such as the long prompt cache's. Nor
 			// do many chat templates take a system message after the first, so a changed section of the prompt is sent them
 			// as a user message in place, by pi² (promptchanges.ts, #629).
-			...(config.api === "openai-completions" ? { compat: { supportsDeveloperRole: false, supportsReasoningEffort: m.reasoning ?? false, supportsLongCacheRetention: false } } : {}),
+			...(config.api === "openai-completions" ? { compat: { supportsDeveloperRole: false, supportsReasoningEffort: reasoning, supportsLongCacheRetention: false } } : {}),
 		} as Model<EndpointApi>;
 	});
 	return createProvider({
@@ -690,8 +787,16 @@ function endpointProvider(config: EndpointConfig): Provider {
 		baseUrl: config.baseUrl,
 		// A stored key is used when there is one. A server without one (Ollama, LM Studio, llama.cpp) is still
 		// "configured": pi-ai refuses to send a request with no key at all, so it is given a stand-in, which such
-		// servers ignore.
-		auth: { apiKey: { name: config.name, resolve: async ({ credential }) => ({ auth: { apiKey: credential?.key ? credential.key : KEYLESS } }) } },
+		// servers ignore. Which key, and the address it goes to, are the endpoint's as it is when the request is sent, and
+		// a key pi² cannot vouch for refuses the request rather than going anywhere (#1745). Being configured is not
+		// judged by that, so the models stay offered and a conversation on one says why it stopped.
+		auth: {
+			apiKey: {
+				name: config.name,
+				check: async () => ({ type: "api_key" }),
+				resolve: async ({ signal }) => ({ auth: await owned(config.id, signal) }),
+			},
+		},
 		models,
 		api,
 	});
@@ -704,6 +809,16 @@ export class Providers {
 	#endpoints: EndpointConfig[];
 	readonly #savingEndpoints = new Map<string, Promise<EndpointConfig>>();
 	readonly #unconfirmedEndpointKeys = new Set<string>();
+	/**
+	 * What `endpoints.json` held that was not loaded (unreadable, under a reserved or provider's id, or an id stored more
+	 * than once), kept as it was at each save, and those ids: no new endpoint is given one, nor its key (#1745).
+	 */
+	readonly #withheldEndpoints: unknown[] = [];
+	readonly #withheldEndpointIds = new Set<string>();
+	/** Key writes under way, by an endpoint's id: until they end, no request goes with its key. */
+	readonly #endpointKeyWrites = new Map<string, number>();
+	/** Counts each start and end of a credential change, by id, so a read of a key can tell one passed it. */
+	readonly #credentialChanges = new Map<string, number>();
 	readonly #endpointSaveWaitMs: number;
 	readonly #refreshCredentials = new Map<string, RefreshCredential>();
 	readonly #deviceId: () => string;
@@ -773,24 +888,56 @@ export class Providers {
 		this.giveWay();
 		this.models.setProvider(demoProvider());
 		this.#endpointsPath = join(home, "endpoints.json");
+		let stored: unknown;
 		try {
-			this.#endpoints = JSON.parse(readFileSync(this.#endpointsPath, "utf8"));
+			stored = JSON.parse(readFileSync(this.#endpointsPath, "utf8"));
 		} catch {
-			this.#endpoints = [];
+			stored = [];
 		}
-		for (const endpoint of this.#endpoints) {
-			// `local` is the id of the models pi² ran on this Mac (#173; RETIRED_LOCAL_PROVIDER in defaultmodel.ts), kept
-			// after that hosting goes (#1736): an endpoint stored under it, by hand or by anything else, is never offered,
-			// asked or sent its key, so that it never answers a choice of one of those models. It is left out, and leaves the
-			// file at the next save; a key stored under its id is neither used nor removed.
-			if (endpoint.id === "local") {
-				this.#endpoints = this.#endpoints.filter((one) => one !== endpoint);
-				this.#log("a saved endpoint under the id local, which is kept for the models pi² ran on this Mac, was left out");
+		// An endpoint is offered, asked and sent its key under its id alone, and the key is stored under that id, in the same
+		// store as every provider's key and MCP server's token (`mcp-…`). So one that could not be offered, which would stop
+		// the engine from starting, is left out, and so is every entry of an id that is not the endpoint's own to have (#1745):
+		// one pi² does not give endpoints (`ENDPOINT_ID`), such as a provider's, a former provider's or an MCP server's, whose
+		// key is not an endpoint's; one stored more than once, even where only one of them can be read, since which address
+		// its key was given for cannot be told; and, should a provider ever take one, a provider's. None of them is offered,
+		// asked or sent a key, a key under its id is neither used nor removed, and the log does not repeat the id. `local` is
+		// the id of the models pi² ran on this Mac (#173; RETIRED_LOCAL_PROVIDER in defaultmodel.ts), kept after that hosting
+		// goes (#1736), so that an endpoint never answers a choice of one of them; it is named in the log, being pi²'s own.
+		// What was left out stays in the file as it was, and its id is given to no new endpoint.
+		const entries: unknown[] = Array.isArray(stored) ? stored : [];
+		const stores = new Map<string, number>();
+		for (const entry of entries) {
+			const id = typeof entry === "object" && entry !== null ? (entry as { id?: unknown }).id : undefined;
+			if (typeof id === "string") stores.set(id, (stores.get(id) ?? 0) + 1);
+		}
+		this.#endpoints = [];
+		let unreadable = 0;
+		const withheld = (entry: unknown, id?: string) => {
+			this.#withheldEndpoints.push(entry);
+			if (id !== undefined) this.#withheldEndpointIds.add(id);
+		};
+		for (const entry of entries) {
+			const endpoint = storedEndpoint(entry);
+			const id = typeof entry === "object" && entry !== null ? (entry as { id?: unknown }).id : undefined;
+			if (endpoint === undefined) {
+				unreadable++;
+				withheld(entry, typeof id === "string" ? id : undefined);
 				continue;
 			}
+			const why = endpoint.id === "local" ? "under the id local, which is kept for the models pi² ran on this Mac,"
+				: !ENDPOINT_ID.test(endpoint.id) ? "under an id pi² does not give endpoints"
+				: stores.get(endpoint.id)! > 1 ? "under an id stored for more than one endpoint"
+				: this.models.getProvider(endpoint.id) !== undefined ? "under the id of a provider pi² has" : undefined;
+			if (why !== undefined) {
+				withheld(entry, endpoint.id);
+				this.#log(`a saved endpoint ${why} was left out`);
+				continue;
+			}
+			this.#endpoints.push(endpoint);
 			if (endpoint.keyUnconfirmed === true) this.#unconfirmedEndpointKeys.add(endpoint.id);
-			this.models.setProvider(endpointProvider(endpoint));
+			this.models.setProvider(endpointProvider(endpoint, this.#endpointAuth));
 		}
+		if (unreadable > 0) this.#log(`${unreadable} saved endpoint(s) could not be read and were left out`);
 	}
 
 	// ---- Models added by hand to built-in providers
@@ -1064,6 +1211,11 @@ export class Providers {
 	async #refreshOne(id: string, storedOnly: boolean, signal: AbortSignal): Promise<ProviderRefresh | undefined> {
 		const endpointNow = () => this.#endpoints.find((e) => e.id === id);
 		const endpointFailed = (why = ENDPOINT_CHANGED): ProviderRefresh => ({ id, name: endpointNow()?.name ?? id, asked: null, outcome: "failed", added: [], unplaced: [], why });
+		// A key being written is a change under way, as a save is; one pi² could not vouch for says so.
+		const keyRefused = (): ProviderRefresh | undefined => {
+			const refusal = this.#endpointKeyRefusal(id);
+			return refusal === undefined ? undefined : endpointFailed(refusal === ENDPOINT_KEY_UNCONFIRMED ? refusal : ENDPOINT_CHANGED);
+		};
 		let deadline: number | undefined;
 		let endpoint: EndpointConfig | undefined, stored: Credential | undefined;
 		while (!signal.aborted) {
@@ -1082,10 +1234,13 @@ export class Providers {
 				} finally { cancelWait.abort(); }
 				continue;
 			}
-			if (this.#unconfirmedEndpointKeys.has(id)) return endpointFailed(ENDPOINT_KEY_UNCONFIRMED);
+			const refused = keyRefused();
+			if (refused !== undefined) return refused;
 			endpoint = endpointNow();
+			const changes = this.#credentialChanges.get(id);
 			try { stored = await this.#credentials.read(id, { signal }); } catch { return; }
-			if (!this.#savingEndpoints.has(id) && endpointNow() === endpoint) break;
+			// A key read while it was being changed, or as the endpoint changed, is read again.
+			if (!this.#savingEndpoints.has(id) && endpointNow() === endpoint && this.#credentialChanges.get(id) === changes && this.#endpointKeyRefusal(id) === undefined) break;
 		}
 		const provider = this.models.getProvider(id);
 		if (signal.aborted || provider === undefined || (storedOnly && stored === undefined)) return;
@@ -1123,6 +1278,8 @@ export class Providers {
 			let listed: ListedModels | undefined;
 			if (!("cannot" in where)) {
 				if ((endpoint === undefined && !(await stillConnected())) || signal.aborted) return;
+				const refused = endpoint === undefined ? undefined : keyRefused();
+				if (refused !== undefined) return refused;
 				result.asked = new URL(where.url).origin;
 				listed = await where.list({ apiKey, headers, forRefresh: true, scrub }, signal);
 			}
@@ -1197,13 +1354,21 @@ export class Providers {
 	#refreshEndpoint(endpoint: EndpointConfig, listed: Map<string, ListedModel>, result: ProviderRefresh, complete: boolean, signal: AbortSignal): void {
 		const known = new Set(endpoint.models.map((model) => model.id));
 		const models = endpoint.models.map((model) => complete ? this.#withListingMark(model, listed.has(model.id)) : model);
+		// A model already there keeps every setting it has, the person's Off for pictures or thinking among them: what the
+		// server says of it now is only whether it is still listed.
 		for (const model of listed.values()) {
-			if (known.has(model.id)) continue;
+			// An id that saving would change (by trimming it) could never be edited as listed.
+			if (known.has(model.id) || model.id.trim() !== model.id || model.id === "") continue;
 			if (result.added.length >= MAX_REFRESH_ADDITIONS) {
 				result.leftOut = (result.leftOut ?? 0) + 1;
 				continue;
 			}
-			const { id, name, contextWindow, maxTokens, vision, thinkingLevels } = model;
+			const { id, name } = model;
+			// Only the hints a model can use are kept; the rest take the defaults, as when the server says nothing.
+			const contextWindow = endpointTokens(model.contextWindow);
+			const maxTokens = endpointTokens(model.maxTokens);
+			const vision = typeof model.vision === "boolean" ? model.vision : undefined;
+			const thinkingLevels = Array.isArray(model.thinkingLevels) ? model.thinkingLevels.filter((level) => (THINKING_LEVELS as readonly string[]).includes(level)) : undefined;
 			models.push({ id, name, contextWindow, maxTokens, vision, thinkingLevels, reasoning: thinkingLevels?.some((level) => level !== "off"), found: "refresh", new: true });
 			result.added.push({ id, name: name ?? id });
 		}
@@ -1411,21 +1576,84 @@ export class Providers {
 	async setKey(providerId: string, key: string): Promise<void> {
 		if (this.models.getProvider(providerId) === undefined) throw new Error(`Unknown provider: ${providerId}`);
 		if (key.trim() === "") throw new Error("The key is empty");
-		this.#credentialChanged(providerId);
-		await this.#credentials.modify(providerId, async () => ({ type: "api_key", key: key.trim() }));
-		this.#credentialChanged(providerId);
+		await this.#changingKey(providerId, () => this.#credentials.modify(providerId, async () => ({ type: "api_key", key: key.trim() })));
 	}
 
 	async logout(providerId: string): Promise<void> {
-		this.#credentialChanged(providerId);
-		await this.models.logout(providerId);
-		this.#credentialChanged(providerId);
+		await this.#changingKey(providerId, () => this.models.logout(providerId));
 	}
 
 	#credentialChanged(providerId: string): void {
 		const check = this.#refreshCredentials.get(providerId);
 		if (check !== undefined) check.changed = true;
+		this.#credentialChanges.set(providerId, (this.#credentialChanges.get(providerId) ?? 0) + 1);
 	}
+
+	/**
+	 * Writes or clears a provider's key. An endpoint's key is used by no request while it is written; one whose write
+	 * failed may be the old key, the new one or none, so it is used for nothing until the endpoint is saved with its key
+	 * again, after a restart too (#1745). A write that succeeds leaves a mark from before as it was: only saving the
+	 * endpoint with its key, the address and the key together, clears it.
+	 */
+	async #changingKey<T>(providerId: string, write: () => Promise<T>): Promise<T> {
+		const endpoint = this.#endpoints.some((e) => e.id === providerId) || this.#savingEndpoints.has(providerId);
+		this.#credentialChanged(providerId);
+		if (endpoint) this.#endpointKeyWrites.set(providerId, (this.#endpointKeyWrites.get(providerId) ?? 0) + 1);
+		try {
+			return await write();
+		} catch (error) {
+			if (endpoint) this.#keyNotConfirmed(providerId);
+			throw error;
+		} finally {
+			if (endpoint) {
+				const left = this.#endpointKeyWrites.get(providerId)! - 1;
+				if (left > 0) this.#endpointKeyWrites.set(providerId, left);
+				else this.#endpointKeyWrites.delete(providerId);
+			}
+			this.#credentialChanged(providerId);
+		}
+	}
+
+	#keyNotConfirmed(id: string): void {
+		this.#unconfirmedEndpointKeys.add(id);
+		const endpoint = this.#endpoints.find((e) => e.id === id);
+		if (endpoint === undefined || endpoint.keyUnconfirmed === true) return;
+		try {
+			this.#saveEndpoints(this.#endpoints.map((e) => e === endpoint ? { ...e, keyUnconfirmed: true } : e));
+		} catch {
+			try { this.#log("pi² could not mark on disk an endpoint key it could not save; it is not used until pi² restarts."); } catch {}
+		}
+	}
+
+	/** Why no request may go with an endpoint's key now, or undefined when one may. */
+	#endpointKeyRefusal(id: string): string | undefined {
+		if (this.#unconfirmedEndpointKeys.has(id)) return ENDPOINT_KEY_UNCONFIRMED;
+		if (this.#endpointKeyWrites.has(id)) return ENDPOINT_KEY_CHANGING;
+		return undefined;
+	}
+
+	/**
+	 * The key a model request to an endpoint goes with, and the address: the endpoint's as it is now, read with no key
+	 * write passing the read, so a key never goes to an address it was not given for. pi-ai's own read is not used, as
+	 * one may have passed it. A key pi² cannot vouch for, or one being written, refuses the request.
+	 */
+	readonly #endpointAuth: EndpointAuth = async (id, signal) => {
+		const current = () => {
+			const refusal = this.#endpointKeyRefusal(id);
+			if (refusal !== undefined) throw new Error(refusal);
+			const endpoint = this.#endpoints.find((e) => e.id === id);
+			if (endpoint === undefined) throw new Error(ENDPOINT_GONE);
+			return endpoint;
+		};
+		for (;;) {
+			current();
+			const changes = this.#credentialChanges.get(id);
+			const credential = await this.#credentials.read(id, { signal });
+			const endpoint = current();
+			if (this.#credentialChanges.get(id) !== changes) continue;
+			return { apiKey: credential?.type === "api_key" && credential.key ? credential.key : KEYLESS, baseUrl: endpoint.baseUrl };
+		}
+	};
 
 	/** Subscription or OAuth sign-in. pi-ai drives the flow and stores the credential. */
 	async login(providerId: string, interaction: AuthInteraction): Promise<void> {
@@ -1438,19 +1666,27 @@ export class Providers {
 
 	// ---- The user's own endpoints
 
+	/**
+	 * Saves a new endpoint, or changes one. Everything given is checked before anything is written or any key touched, so
+	 * a refused save leaves the endpoint, its models and its key as they were.
+	 */
 	async saveEndpoint(input: { id?: string; name: string; baseUrl: string; api: string; models: EndpointModel[]; key?: string }): Promise<EndpointConfig> {
+		if (typeof input !== "object" || input === null) throw new Error("Give the endpoint a name");
+		if (typeof input.name !== "string" || input.name.trim() === "") throw new Error("Give the endpoint a name");
 		const name = input.name.trim();
+		if (typeof input.baseUrl !== "string") throw new Error("The base URL must start with http:// or https://");
 		const baseUrl = input.baseUrl.trim().replace(/\/+$/, "");
-		if (name === "") throw new Error("Give the endpoint a name");
 		if (!/^https?:\/\/\S+$/.test(baseUrl)) throw new Error("The base URL must start with http:// or https://");
-		if (!ENDPOINT_APIS.includes(input.api as EndpointApi)) throw new Error(`Unknown API style: ${input.api}`);
-		const askedModels = input.models.filter((m) => typeof m.id === "string" && m.id.trim() !== "");
-		if (askedModels.length === 0) throw new Error("Add at least one model");
-		let id = input.id;
+		if (!ENDPOINT_APIS.includes(input.api as EndpointApi)) throw new Error(`Unknown API style: ${String(input.api)}`);
+		if (input.id != null && typeof input.id !== "string") throw new Error(`Unknown endpoint: ${String(input.id)}`);
+		if (input.key != null && typeof input.key !== "string") throw new Error("The endpoint's key must be text");
+		const askedModels = endpointChoices(input.models);
+		let id = input.id ?? undefined;
 		if (id === undefined) {
 			const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "endpoint";
 			id = `custom-${slug}`;
-			for (let n = 2; this.models.getProvider(id) !== undefined || this.#savingEndpoints.has(id); n++) id = `custom-${slug}-${n}`;
+			const taken = (one: string) => this.models.getProvider(one) !== undefined || this.#savingEndpoints.has(one) || this.#withheldEndpointIds.has(one);
+			for (let n = 2; taken(id); n++) id = `custom-${slug}-${n}`;
 		} else if (!this.#endpoints.some((e) => e.id === id)) {
 			throw new Error(`Unknown endpoint: ${id}`);
 		}
@@ -1459,35 +1695,39 @@ export class Providers {
 		const saving = Promise.resolve().then(async () => {
 			await prior?.catch(() => {});
 			const previous = this.#endpoints.find((e) => e.id === endpointId);
-			const models = askedModels.map(({ id, name, contextWindow, reasoning, vision }) => {
-				const known = previous?.models.find((m) => m.id === id);
+			const models = askedModels.map((chosen) => {
+				const known = previous?.models.find((m) => m.id === chosen.id);
+				// What a refresh learnt of a model and the person cannot change here (its longest answer, its levels) stays.
 				const kept = known?.found === "refresh"
 					? { found: known.found, new: known.new, unlisted: known.unlisted, maxTokens: known.maxTokens, thinkingLevels: known.thinkingLevels }
 					: {};
-				return { id, name, contextWindow, reasoning, vision, ...kept };
+				return { ...chosen, ...kept };
 			});
-			const key = input.key !== undefined && input.key.trim() !== "" ? input.key : undefined;
+			const key = typeof input.key === "string" && input.key.trim() !== "" ? input.key : undefined;
 			let cleanupFailed = false;
-			if (input.id === undefined && key === undefined) {
-				// A removed endpoint may have left a credential under this id. Never use it to refresh the new address.
-				this.#credentialChanged(endpointId);
+			if (input.id == null && key === undefined) {
+				// A removed endpoint may have left a credential under this id. Never use it to refresh or ask the new address.
 				try {
-					await this.#credentials.delete(endpointId);
+					await this.#changingKey(endpointId, () => this.#credentials.delete(endpointId));
+					// Nothing is left under the id now, whatever an earlier attempt that was not saved left.
+					this.#unconfirmedEndpointKeys.delete(endpointId);
 				} catch {
 					cleanupFailed = true;
 					try { this.#log("pi² could not clear a previous key for the new endpoint; refresh will skip it."); } catch {}
-				} finally { this.#credentialChanged(endpointId); }
+				}
 			}
 			const config: EndpointConfig = {
 				id: endpointId, name, baseUrl, api: input.api as EndpointApi, models,
-				...(key !== undefined || cleanupFailed || previous?.keyUnconfirmed === true ? { keyUnconfirmed: true } : {}),
+				...(key !== undefined || cleanupFailed || previous?.keyUnconfirmed === true || this.#unconfirmedEndpointKeys.has(endpointId) ? { keyUnconfirmed: true } : {}),
 			};
 			this.#saveEndpoints([...this.#endpoints.filter((e) => e.id !== endpointId), config]);
 			if (key !== undefined || cleanupFailed) this.#unconfirmedEndpointKeys.add(endpointId);
-			this.models.setProvider(endpointProvider(config));
+			this.models.setProvider(endpointProvider(config, this.#endpointAuth));
 			if (key === undefined) return endpointWithoutKeyMark(config);
 			// A rejected key write leaves the saved row and its mark in place, and propagates main's error.
 			await this.setKey(endpointId, key);
+			// While another write of its key is under way, which key will be stored is not known yet: the mark stays.
+			if (this.#endpointKeyWrites.has(endpointId)) return endpointWithoutKeyMark(config);
 			this.#unconfirmedEndpointKeys.delete(endpointId);
 			try {
 				this.#saveEndpoints(this.#endpoints.map((e) => e.id === endpointId ? endpointWithoutKeyMark(e) : e));
@@ -1537,13 +1777,13 @@ export class Providers {
 
 	#updateEndpointModels(endpoint: EndpointConfig, models: EndpointModel[]): void {
 		const updated = { ...endpoint, models };
-		const provider = endpointProvider(updated);
+		const provider = endpointProvider(updated, this.#endpointAuth);
 		this.#saveEndpoints(this.#endpoints.map((entry) => entry === endpoint ? updated : entry));
 		this.models.setProvider(provider);
 	}
 
 	#saveEndpoints(endpoints: EndpointConfig[]): void {
-		saveModelsFile(this.#endpointsPath, endpoints);
+		saveModelsFile(this.#endpointsPath, [...endpoints, ...this.#withheldEndpoints]);
 		this.#endpoints = endpoints;
 	}
 }
