@@ -34,7 +34,7 @@
 // of that catalog speaks its API; no request is made.
 
 import assert from "node:assert/strict";
-import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -43,7 +43,7 @@ import { type Api, createModels, createProvider, InMemoryCredentialStore, type M
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { OWNER, RECORD, restoreBackup } from "../src/backup.ts";
 import { Providers } from "../src/providers.ts";
-import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
+import { awakeStandIn, EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-backup-partial-")));
@@ -52,17 +52,68 @@ const chosen = join(work, "chosen");
 mkdirSync(home);
 mkdirSync(chosen);
 const gate = join(work, "backup-gate");
+// Registered, so its items go when the test exits, by a signal too, through patience.ts's bounded clean-up alone.
 const service = testKeychain(`dev.pi2.credentials.test-backup-partial-${process.pid}`);
-const app = standInApp();
 const engines: ChildProcess[] = [];
+// The engines' whole environment, named here rather than inherited (#1747): no key, token, proxy, Node option or other
+// setting of the shell that ran the test reaches them. HOME is the real one, through which the test Keychain service is
+// found; PATH the system's own; TMPDIR this process's, so that the engine's socket and scratch folders are where this
+// test looks; PI2_RUN, when set, so that what started the test can still stop what it leaves. The stand-in app and the
+// awake stand-in go to the engines alone.
+const environment: NodeJS.ProcessEnv = {
+	HOME: process.env.HOME,
+	PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+	TMPDIR: process.env.TMPDIR,
+	PI2_RUN: process.env.PI2_RUN,
+	PI2_AWAKE_PROGRAM: awakeStandIn(),
+	PI2_AWAKE_POWER: "ac",
+	PI2_APP_BUNDLE: standInApp(),
+};
+
+// Nothing here may reach a model provider or any other host (#1747): each engine refuses, in its own process and from
+// before its first line runs, every connection that is not to 127.0.0.1 or a Unix socket, at the socket, below fetch,
+// the HTTP clients and TLS, before any name is looked up. Each refusal is written down, so the test fails naming where,
+// even when the engine catches it and carries on.
+const refusedLog = join(work, "refused-off-loopback.log");
+const barrier = `import fs from "node:fs";
+import net from "node:net";
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...args) {
+	const first = args[0];
+	const options = Array.isArray(first) ? first[0]
+		: first !== null && typeof first === "object" ? first
+		: typeof first === "string" && !/^\\d+$/.test(first) ? { path: first }
+		: { port: first, host: typeof args[1] === "string" ? args[1] : undefined };
+	if (typeof options?.path === "string" && options.path !== "") return connect.apply(this, args);
+	const host = typeof options?.host === "string" && options.host !== "" ? options.host : "localhost";
+	if (host === "127.0.0.1") return connect.apply(this, args);
+	const where = host + ":" + String(options?.port);
+	fs.appendFileSync(${JSON.stringify(refusedLog)}, where + "\\n");
+	process.stderr.write("backuppartial.ts: refused a connection off loopback, to " + where + "\\n");
+	const error = Object.assign(new Error("backuppartial.ts refused a connection off loopback, to " + where), { code: "ECONNREFUSED" });
+	process.nextTick(() => this.destroy(error));
+	return this;
+};`;
+
+/** Where the barrier refused a connection off loopback, in every engine of this test so far. */
+function refusedOffLoopback(): string[] {
+	try {
+		return readFileSync(refusedLog, "utf8").split("\n").filter((line) => line !== "");
+	} catch {
+		return [];
+	}
+}
+
+// Before `work` is removed below: a refusal anywhere fails the run, after an assertion failed or a refusal was swallowed.
+process.prependListener("exit", () => {
+	const refused = refusedOffLoopback();
+	if (refused.length === 0) return;
+	process.stderr.write(`backuppartial.ts: refused connections off loopback, to ${refused.join(", ")}. Nothing in this test may reach a provider.\n`);
+	process.exitCode = 1;
+});
 process.on("exit", () => {
 	for (const engine of engines) if (engine.exitCode === null && engine.signalCode === null) engine.kill("SIGKILL");
 	rmSync(work, { recursive: true, force: true });
-	try {
-		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", service], { stdio: "ignore" });
-	} catch {
-		// None left.
-	}
 });
 
 function step(name: string): void {
@@ -71,8 +122,8 @@ function step(name: string): void {
 
 function start(): ChildProcess {
 	const log = openSync(join(home, "engine.log"), "a");
-	const engine = spawn(process.execPath, [main], {
-		env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: service, PI2_LOGIN_SHELL: "off", PI2_CARRY_NEVER: "1", PI2_APP_BUNDLE: app, PI2_BACKUP_GATE: gate },
+	const engine = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(barrier)}`, main], {
+		env: { ...environment, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: service, PI2_LOGIN_SHELL: "off", PI2_CARRY_NEVER: "1", PI2_BACKUP_GATE: gate },
 		stdio: ["ignore", log, log],
 	});
 	closeSync(log);
@@ -182,6 +233,8 @@ assert.deepEqual((await client.call("engine.info")).backup, { unfinished: null }
 client.close();
 await stop(engine);
 step("two backups into one folder at once each leave the other's copy alone, and both finish");
+assert.deepEqual(refusedOffLoopback(), [], "no engine tried to connect off loopback (refused by the test's barrier)");
+step("no engine, at either start, tried to connect off loopback");
 
 // ---- A restore keeps each endpoint's key to the address it was given for (#1747)
 

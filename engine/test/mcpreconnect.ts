@@ -17,10 +17,7 @@ import { join } from "node:path";
 import { restoreBackup } from "../src/backup.ts";
 import { guardRestoredMcp, McpServers } from "../src/mcp.ts";
 import { socketPathFor } from "../src/socket.ts";
-import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
-// The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
-// for the app's, as the tests that answer for the person already do (#504).
-process.env.PI2_APP_BUNDLE = standInApp();
+import { awakeStandIn, EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi2-mcpreconnect-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
@@ -92,6 +89,11 @@ function hold(): { held: string; gate: string } {
 	return { held: join(scratch, `held-${holds}`), gate: join(scratch, `gate-${holds}`) };
 }
 const holding = (held: string) => until("the server to hold the call", () => existsSync(held) && readFileSync(held, "utf8") !== "" && Number(readFileSync(held, "utf8")));
+/** Where the engine's barrier (below) refused a connection off loopback. */
+const refusedLog = join(scratch, "refused-off-loopback.log");
+function refusedOffLoopback(): string[] {
+	return existsSync(refusedLog) ? readFileSync(refusedLog, "utf8").split("\n").filter((line) => line !== "") : [];
+}
 
 try {
 	// ---- A restored backup's servers, and the tokens the Keychain keeps under their ids (#1747)
@@ -1129,8 +1131,45 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	const home = join(scratch, "home");
 	mkdirSync(home);
 	writeFileSync(join(home, "mcp.json"), JSON.stringify([serverConfig("e", "E")]));
-	const engine = spawn(process.execPath, [main], {
-		env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-mcpreconnect-${process.pid}`), PI2_LOGIN_SHELL: "off", PI2_DEMO_TOKENS_PER_SECOND: "1000" },
+	// The engine's whole environment, named here rather than inherited (#1747): no key, token, proxy, Node option or other
+	// setting of the shell that ran the test reaches it, nor the servers it starts. HOME is the real one, through which the
+	// test Keychain service is found; PATH the system's own; TMPDIR this process's, so that the engine's socket is where
+	// this test looks; PI2_RUN, when set, so that what started the test can still stop what it leaves. The engine takes
+	// changes to what the person set only from its app's connection (#513): this test's connection stands for the app's,
+	// as the tests that answer for the person already do (#504), through a stand-in given to this engine alone.
+	const environment: NodeJS.ProcessEnv = {
+		HOME: process.env.HOME,
+		PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+		TMPDIR: process.env.TMPDIR,
+		PI2_RUN: process.env.PI2_RUN,
+		PI2_AWAKE_PROGRAM: awakeStandIn(),
+		PI2_AWAKE_POWER: "ac",
+		PI2_APP_BUNDLE: standInApp(),
+	};
+	// Nothing here may reach a model provider or any other host (#1747): the engine refuses, in its own process and from
+	// before its first line runs, every connection that is not to 127.0.0.1 or a Unix socket, at the socket, below fetch,
+	// the HTTP clients and TLS, before any name is looked up, and writes each refusal down for the checks below.
+	const barrier = `import fs from "node:fs";
+import net from "node:net";
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...args) {
+	const first = args[0];
+	const options = Array.isArray(first) ? first[0]
+		: first !== null && typeof first === "object" ? first
+		: typeof first === "string" && !/^\\d+$/.test(first) ? { path: first }
+		: { port: first, host: typeof args[1] === "string" ? args[1] : undefined };
+	if (typeof options?.path === "string" && options.path !== "") return connect.apply(this, args);
+	const host = typeof options?.host === "string" && options.host !== "" ? options.host : "localhost";
+	if (host === "127.0.0.1") return connect.apply(this, args);
+	const where = host + ":" + String(options?.port);
+	fs.appendFileSync(${JSON.stringify(refusedLog)}, where + "\\n");
+	process.stderr.write("mcpreconnect.ts: refused a connection off loopback, to " + where + "\\n");
+	const error = Object.assign(new Error("mcpreconnect.ts refused a connection off loopback, to " + where), { code: "ECONNREFUSED" });
+	process.nextTick(() => this.destroy(error));
+	return this;
+};`;
+	const engine = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(barrier)}`, main], {
+		env: { ...environment, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-mcpreconnect-${process.pid}`), PI2_LOGIN_SHELL: "off", PI2_DEMO_TOKENS_PER_SECOND: "1000" },
 		stdio: ["ignore", "ignore", "inherit"],
 	});
 	engines.push(engine);
@@ -1181,8 +1220,16 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 
 	client.close();
 	await stop(engine);
+	assert.deepEqual(refusedOffLoopback(), [], "the engine tried to connect off loopback (refused by the test's barrier)");
+	step("the engine never tried to connect off loopback");
 } finally {
 	for (const engine of engines) await stop(engine);
+	// Before `scratch` goes: a refusal fails the run, after an assertion failed or a refusal was swallowed too.
+	const refused = refusedOffLoopback();
+	if (refused.length > 0) {
+		process.stderr.write(`mcpreconnect.ts: refused connections off loopback, to ${refused.join(", ")}. Nothing in this test may reach a provider.\n`);
+		process.exitCode = 1;
+	}
 	const reached = socketPathFor(join(scratch, "home"));
 	if (reached !== join(scratch, "home", "engine.sock")) rmSync(join(reached, ".."), { force: true });
 	// Had a check failed part-way, a test server could be left: stop any that is still this test's own.
