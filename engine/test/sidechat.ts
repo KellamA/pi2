@@ -1397,6 +1397,8 @@ try {
 
 	const pack = { provider: "local", modelId: "pack-1736" };
 	const noneOffered = "No model is available for the side chat: sign in to its provider again in Settings › Providers, or choose a model that is offered in the menu below, then ask again.";
+	// A held choice is said as held, with nothing of a sign-in, which would not bring it back.
+	const localHeld = (modelId: string) => `The side chat's model, ${modelId}, ran on this Mac, and is not set up here now. pi² has not sent this to any other model: choose another in the menu below, then ask again.`;
 	/** Asks side chat `id`, which must end without a model: no answer, and no request to any provider. */
 	const heldIn = async (id: number, question: string) => {
 		const before = [c.items(id, "assistant").length, failingRequests, proxied.length];
@@ -1418,8 +1420,8 @@ try {
 	const ks = (await c.call("sideChat.open", { projectId: K })).id as number;
 	await c.open(ks);
 	const fromOrchestrator = await heldIn(ks, "Only on this Mac, as its orchestrator is.");
-	assert.deepEqual([fromOrchestrator.sideChatModel.from, fromOrchestrator.sideChatModel.next, fromOrchestrator.failure.detail], ["none", null, noneOffered],
-		"the default for agents, offered, is not taken in its place");
+	assert.deepEqual([fromOrchestrator.sideChatModel, fromOrchestrator.failure.detail], [{ from: "none", gone: pack, next: null }, localHeld(pack.modelId)],
+		"the default for agents, offered, is not taken in its place; `gone` names the pack that holds it, not the removed model last picked before it");
 	// The orchestrator given another model on purpose: the next question is answered on it.
 	await c.call("agents.save", { agent: { id: orchestratorK, name: nameK, model: demoText } });
 	await c.answer(ks, "And on the orchestrator's model now?");
@@ -1449,7 +1451,7 @@ try {
 	await c.open(anew.id);
 	await c.open(ns);
 	const picked = await heldIn(ns, "Only on this Mac.");
-	assert.deepEqual([picked.sideChatModel, picked.failure.detail], [{ from: "none", gone: pack, next: null }, noneOffered], "the model last picked and the orchestrator's, offered, are not taken in its place");
+	assert.deepEqual([picked.sideChatModel, picked.failure.detail], [{ from: "none", gone: pack, next: null }, localHeld(pack.modelId)], "the model last picked and the orchestrator's, offered, are not taken in its place");
 	assert.deepEqual([chosenFor(N)?.model, lastPicked()?.model], [pack, demoText], "the choice is kept as it was, and so is the last pick");
 	// Another model chosen for the side chat on purpose: the next question is answered on it.
 	await c.call("conversation.configure", { id: ns, model: demoText });
@@ -1457,6 +1459,33 @@ try {
 	await c.answer(ns, "And on the model chosen now?");
 	assert.equal(c.items(ns, "assistant").at(-1)!.model, "demo-text");
 	step("a side chat's pick that ran on this Mac, stored before that hosting was removed, is held, not passed by for a later tier, until another is chosen");
+
+	// The project's pick not offered (its endpoint removed above), and the model last picked for any side chat one that ran
+	// on this Mac (#1772): the project's pick is passed by, the last pick holds the question, and it is the one said, as
+	// held, not the project's pick as signed out. The orchestrator's tier, offered, is not taken either.
+	c.close();
+	await stop(engine);
+	const storedBefore = new DatabaseSync(join(home, "session.sqlite"));
+	try {
+		const latest = storedBefore.prepare("SELECT r.document_id AS doc, r.seq FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.document_id DESC, r.seq DESC LIMIT 1").get(JSON.stringify("pi2.projects"))!;
+		assert.equal(storedBefore.prepare("UPDATE document_revisions SET content = json_set(content, ?, json(?), '$.lastSideChatModel', json(?)) WHERE document_id = ? AND seq = ?").run(`$.sideChatModels.\"${N}\"`, JSON.stringify({ model: failingModel }), JSON.stringify({ model: pack, thinkingLevel: null }), latest.doc!, latest.seq!).changes, 1);
+	} finally {
+		storedBefore.close();
+	}
+	engine = boot();
+	c = client = await Client.connect(engine, home);
+	await c.until("first events", () => c.events.agents && c.events.projects && c.events.library && c.events.providers);
+	await c.open(anew.id);
+	await c.open(ns);
+	await c.until("the last pick held, once what is offered is known", () => c.state(ns)?.sideChatModel?.from === "none");
+	const heldLater = await heldIn(ns, "Only on this Mac, as last picked.");
+	assert.deepEqual([heldLater.sideChatModel, heldLater.failure.detail], [{ from: "none", gone: pack, next: null }, localHeld(pack.modelId)], "the tier that holds it is said, not the project's pick passed by before it");
+	assert.deepEqual([chosenFor(N)?.model, lastPicked()?.model], [failingModel, pack], "the choices are kept as they were");
+	await c.call("conversation.configure", { id: ns, model: demoText });
+	assert.deepEqual([chosenFor(N)?.model, lastPicked()?.model], [demoText, demoText], "the choice made now replaces both");
+	await c.answer(ns, "And on the model chosen now, after the last pick held?");
+	assert.equal(c.items(ns, "assistant").at(-1)!.model, "demo-text");
+	step("a project's pick not offered, then a last pick that ran on this Mac: the last pick holds the question and is the one said, with no sign-in");
 
 	// ---- A model added by hand that pi² can no longer set up (#1751): held, not passed by for a later tier
 
@@ -1484,7 +1513,8 @@ try {
 	await c.open(anew.id);
 	await c.until("the pick held, once what is offered is known", () => c.state(ns)?.sideChatModel?.from === "none");
 	const pickedAdded = await heldIn(ns, "Only on the model picked.");
-	assert.deepEqual([pickedAdded.sideChatModel, pickedAdded.failure.detail], [{ from: "none", gone: added, next: null }, noneOffered], "the model last picked, offered, is not taken in its place");
+	const addedHeldWords = `The side chat's model, ${added.modelId}, was added by hand, and pi² cannot set it up from what is saved of it now. pi² has not sent this to any other model: choose another in the menu below, then ask again.`;
+	assert.deepEqual([pickedAdded.sideChatModel, pickedAdded.failure.detail], [{ from: "none", gone: added, next: null }, addedHeldWords], "the model last picked, offered, is not taken in its place");
 	assert.deepEqual([chosenFor(N)?.model, lastPicked()?.model], [added, demoText], "the choices are kept as they were");
 	// Then groq's added models saved as something pi² cannot read: the pick is still held, and said as one pi² cannot
 	// check, not as one added by hand nor as a sign-in; the file is kept byte for byte, and put back after (#1751).
@@ -1612,7 +1642,7 @@ try {
 	const { submissionId: unanswered } = await c.call("submit", { id: ns, text: "Is anyone there?" });
 	const ended = await c.until("the question ended", () => c.items(ns, "user").some((item) => item.text === "Is anyone there?") && c.state(ns)?.busy === false && c.state(ns)?.failure != null && c.state(ns));
 	assert.equal(ended.failure.reason, "no_model", "an outcome of its own, with no request");
-	assert.equal(ended.failure.detail, "No model is available for the side chat: sign in to its provider again in Settings › Providers, or choose a model that is offered in the menu below, then ask again.");
+	assert.equal(ended.failure.detail, noneOffered, "none held: every tier passed by, so a sign-in is said");
 	assert.deepEqual(ended.sideChatModel, { from: "none", gone: groq, next: null });
 	assert.equal(ended.agent.model, null, "its model is none, not the stand-in");
 	const { submission: outcome } = await c.call("submission.get", { id: ns, submissionId: unanswered });

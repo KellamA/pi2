@@ -23,7 +23,7 @@ import type { Providers } from "./providers.ts";
 import { type Params, repeated, text } from "./requests.ts";
 import { runningCommands } from "./running.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
-import { isLegacySideChat, modelShown, noModelWords, UNKNOWN_DEVICE_CONVERSATION, wireAddedUnchecked } from "./sidechat.ts";
+import { isLegacySideChat, modelNamedIn, modelShown, noModelWords, UNKNOWN_DEVICE_CONVERSATION, wireAddedUnchecked } from "./sidechat.ts";
 import { agentOf, type Meta, type ModelRef } from "./state.ts";
 import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item, teamWakeContext, teamWakeItems, textOf, toItem, wakeLabel, withOutsideText, withTeamWake } from "./transcript.ts";
 import { type UsageDocShape, type UsageJson, usageTotals } from "./usage.ts";
@@ -81,8 +81,12 @@ const addedUnchecked = (model: ModelRef): string | undefined => providers.addedU
 /**
  * What a run's failure says, for the model it was asked of. pi durable names a model it cannot find by its key, and a
  * provider's refusal of a model added by hand does not say that pi² only guessed it was there; both are said plainly.
+ * A `no_model` failure is said of the model pi durable named (`modelNamedIn`), the one the run asked for and that stopped
+ * it, rather than of the conversation's model now, which a choice since may have changed; of the conversation's model
+ * when it names none.
  */
-function failureDetail(failure: { reason: string; detail?: string }, model: ModelRef | undefined): string | null {
+function failureDetail(failure: { reason: string; detail?: string }, conversationModel: ModelRef | undefined): string | null {
+	const model = failure.reason === "no_model" ? (modelNamedIn(failure.detail) ?? conversationModel) : conversationModel;
 	const provider = model === undefined ? undefined : providers.models.getProvider(model.provider);
 	if (failure.reason === "no_model" && model !== undefined) {
 		// A model that ran on this Mac is held when it is not there now, never swapped for another (#1736, `localChoice`);
