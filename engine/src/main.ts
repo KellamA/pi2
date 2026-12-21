@@ -68,7 +68,7 @@ import { broadcast, type Client, clients, send } from "./clients.ts";
 import { dirtyUsage, overBudget, refreshUsage, repriceUsage, scheduleUsageRefresh, Spend, type UsageDocShape, usageById, usageRowsChanged, usageSummary, usageTimer, usageTotals, wireUsage } from "./usage.ts";
 import { checkPersonStart, type Params, repeated, startConfirmation, text } from "./requests.ts";
 import { providerRequests, wireProviderRequests } from "./providerrequests.ts";
-import { addCommandRule, agentRequests, saveAgent, wireAgentRequests } from "./agentrequests.ts";
+import { addCommandRule, agentRequests, makeStarters, saveAgent, wireAgentRequests } from "./agentrequests.ts";
 import { conversationRequests, wireConversationEvents } from "./conversationevents.ts";
 import { activityEvent, agentsEvent, announceActivity, announceInbox, inboxEvent, libraryEvent, wireAppEvents } from "./appevents.ts";
 import { compactionSettingsEvent, settingsRequests, wireSettingsRequests } from "./settingsrequests.ts";
@@ -94,7 +94,7 @@ import { sweepRuns, useRunFolder } from "./processes.ts";
 import { dueForArchive, isArchived, isDeleted, isPutAway, migrateDeleted } from "./archive.ts";
 import { versionRequests, Versions } from "./versions.ts";
 import { placeWatcherFindsIn, watcherFindsMayWait } from "./watchers.ts";
-import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
+import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, takeAgentSwitch } from "./state.ts";
 import { allProjects, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, Projects, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
 import { cancelDestinationReportsIn } from "./reports.ts";
 import { earlierLeadIn, leadFenced, oneAtATime, orchestratorConversation, placeInput, refuseEarlier, refuseEarlierLead, tellOrchestrator } from "./orchestrator.ts";
@@ -1750,11 +1750,9 @@ versionsWatch.start(async (call) => {
 	for (const client of clients) for (const subscription of client.subscriptions.values()) void subscription.follow().then(() => subscription.push());
 });
 
-// Agents: created with three starters on a first launch, then whatever the person makes of them.
-await harness.commit(async (tx) => {
-	const doc = await tx.doc(Agents);
-	if (Object.keys(doc.agents).length === 0) for (const agent of starterAgents(Date.now())) doc.agents[agent.id] = agent;
-}, context);
+// Agents: created with three starters on a first launch, then whatever the person makes of them. A list found with no
+// agent is given them again under ids nothing kept still names (#1765).
+await harness.commit(async (tx) => void (await makeStarters(tx, Date.now())), context);
 const agentsWatch = await harness.watchDoc(Agents, context);
 if (agentsWatch === undefined) throw new Error("The agents document could not be opened");
 setAgents(agentsWatch.value.agents);
