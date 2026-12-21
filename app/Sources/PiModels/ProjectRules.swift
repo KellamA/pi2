@@ -144,7 +144,15 @@ public struct NeedItem: Decodable, Equatable, Identifiable, Sendable {
     /// A decision a `present` call put (#946): what it is about, for its pictures on the card. Absent for every other
     /// need, a `needs_you` decision among them.
     public let presentation: Presentation?
+    /// Who asks, for an item of a team under the top (15.10): only when the key reads whole. Absent, and also null, of
+    /// the wrong type, or with a field missing or mistyped, it is nil, and the item is read as ever.
     public let askedIn: AskedIn?
+    /// Whether the item carried an `askedIn` key at all, whole or not (#1405). The engine sends it only on a team's item,
+    /// and 15.4 sends an optional key absent, never null, so any value counts, null included. Nothing of a value that does
+    /// not read is kept: no team, name, line or path, so this attributes the item to no one and makes nothing visible.
+    /// It is evidence for one thing alone: that a notification of the item must fall back to a team card's status-only
+    /// words (32.2, T55), never the card's own.
+    public let askedInPresent: Bool
     public let forPerson: Bool?
     public let revision: Int?
     public let teamPayload: TeamNeedPayload?
@@ -181,6 +189,7 @@ public struct NeedItem: Decodable, Equatable, Identifiable, Sendable {
         let hidden = try f.decodeIfPresent(Bool.self, forKey: .partHidden)
         partHidden = hidden
         askedIn = try? f.decode(AskedIn.self, forKey: .askedIn)
+        askedInPresent = f.contains(.askedIn)
         forPerson = (kind == "question" || kind == "decision") && (try? f.decode(Bool.self, forKey: .forPerson)) == true ? true : nil
         revision = try teamKind.map { _ in try f.teamRevision(.revision) }
         teamPayload = teamKind.flatMap { try? TeamNeedPayload(from: decoder, kind: $0, partial: hidden == true) }

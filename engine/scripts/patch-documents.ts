@@ -26,6 +26,15 @@
 // stored version other than the token's is refused before anything loads it, since `doc()` would migrate it and store
 // the migration as a base; a write staged here, or a terminal owner, met after any wait is followed or refused as
 // `hasDoc()` does, and an acquisition of `doc()`'s that fails passes on its error. Nothing in the engine calls it yet.
+//
+// `tx.sameVersionDoc(token)` (#1383) is `existingDoc()` for a session singleton alone, by the same code, with one
+// difference: a document stored, or cached by the Session, at a version other than the token's, older or newer, is a
+// miss, `undefined`, rather than a refusal, found from the stored version before anything materializes, migrates,
+// caches or stages it. A commit that must go on whatever a newer pi² left in a document it only follows (a
+// cancellation that must not roll back over a document it cannot read) asks with it. What this transaction staged is
+// followed as `existingDoc()` follows it, with what a token of another version staged a miss too: a draft is never
+// handed out through a token of another version than the one it was opened with. Retirements, replacements, the key's
+// gate, an acquisition's failure and Storage's errors are `existingDoc()`'s. Nothing in the engine calls it yet.
 const durable = "node_modules/@earendil-works/pi-durable/dist/";
 const declaration = `    /** Patched by pi2 (#1642, #1377): whether a session singleton, or a task singleton of exactly this task, exists in this transaction, as stored or staged here; stages nothing. */
     hasDoc<T extends JsonObject>(token: SessionDocToken<T>): Promise<boolean>;
@@ -33,12 +42,14 @@ const declaration = `    /** Patched by pi2 (#1642, #1377): whether a session si
     /** Patched by pi2 (#1377): the live draft doc() gives for a session singleton, or a task singleton of exactly this task, that exists here; undefined when missing or retired. Creates, retires and migrates nothing. */
     existingDoc<T extends JsonObject>(token: SessionDocToken<T>): Promise<Draft<T> | undefined>;
     existingDoc<T extends JsonObject>(token: TaskDocToken<T>, taskId: TaskId): Promise<Draft<T> | undefined>;
+    /** Patched by pi2 (#1383): existingDoc() for a session singleton, but undefined, not a refusal, when it is stored or staged at a version other than the token's, found before anything loads or migrates it. */
+    sameVersionDoc<T extends JsonObject>(token: SessionDocToken<T>): Promise<Draft<T> | undefined>;
     retireDoc<T extends JsonObject>(token: SessionDocToken<T>): Promise<void>;`;
 const anchor = `    retireDoc<T extends JsonObject>(token: SessionDocToken<T>): Promise<void>;`;
 
 export const DOCUMENT_PATCHES = [
 	{
-		why: "ask whether a session or task singleton exists, or open it only if it does, without creating it (#1642, #1377)",
+		why: "ask whether a session or task singleton exists, or open it only if it does, without creating it, or a session singleton only at its own version (#1642, #1377, #1383)",
 		file: `${durable}session/transaction.js`,
 		find: `    retireDoc(token, ...args) {`,
 		replace: `    /** Patched by pi2 (engine/scripts/patch-documents.ts, #1642, #1377): whether a session singleton, or a task singleton of exactly this task, exists in this transaction, as stored or as staged here. Stages, creates, allocates and retires nothing, and reads no task. */
@@ -101,13 +112,29 @@ export const DOCUMENT_PATCHES = [
                 throw new TypeError("Tx.existingDoc() takes " + definition.kind + (scope === "session" ? " alone" : " with one positive safe-integer task ID"));
             const resolved = resolveAddress(definition, args);
             this.#assertTaskDocumentsOpen(resolved); // the owner check doc() makes first
-            return this.#track(this.#existingDoc(definition, resolved));
+            return this.#track(this.#existingDoc(definition, resolved, false));
         }
         catch (error) {
             return Promise.reject(error);
         }
     }
-    async #existingDoc(definition, resolved) {
+    /** Patched by pi2 (engine/scripts/patch-documents.ts, #1383): existingDoc() for a session singleton, by the same code, but a document stored, cached or staged here at a version other than the token's is a miss, undefined, found before anything materializes, migrates, caches or stages it, rather than a refusal. */
+    sameVersionDoc(token, ...args) {
+        try {
+            this.#assertOpen();
+            const definition = token.definition;
+            if (definition.scope !== "session" || definition.family === true)
+                throw new TypeError("Tx.sameVersionDoc() takes a session singleton, not " + definition.kind);
+            if (args.length !== 0)
+                throw new TypeError("Tx.sameVersionDoc() takes " + definition.kind + " alone");
+            return this.#track(this.#existingDoc(definition, resolveAddress(definition, args), true));
+        }
+        catch (error) {
+            return Promise.reject(error);
+        }
+    }
+    // otherVersionMisses: sameVersionDoc()'s answer, undefined, for another version where existingDoc() refuses it.
+    async #existingDoc(definition, resolved, otherVersionMisses) {
         const { id, address } = resolved;
         // After every wait: settled, or the owner task staged as terminal, refuse; true when something was staged meanwhile.
         const resumed = () => {
@@ -115,10 +142,14 @@ export const DOCUMENT_PATCHES = [
             this.#assertTaskDocumentsOpen(resolved);
             return this.#latestDocumentByAddress.has(id);
         };
-        // Opening another version would migrate it, and the commit would store the migration as a base.
+        // Opening another version would migrate it, and the commit would store the migration as a base. False only for
+        // sameVersionDoc(), whose callers then answer undefined with nothing loaded, installed or staged.
         const sameVersion = (record, version) => {
-            if (version !== definition.version)
-                throw new Error("Document " + record.id + " (" + record.kind + ") is at version " + version + ", not " + definition.version + ": Tx.existingDoc() does not migrate it");
+            if (version === definition.version)
+                return true;
+            if (otherVersionMisses)
+                return false;
+            throw new Error("Document " + record.id + " (" + record.kind + ") is at version " + version + ", not " + definition.version + ": Tx.existingDoc() does not migrate it");
         };
         for (;;) {
             const latest = this.#latestDocumentByAddress.get(id);
@@ -137,7 +168,8 @@ export const DOCUMENT_PATCHES = [
                 }
                 resumed();
                 if (this.#latestDocumentByAddress.get(id) === latest && !latest.retireOnCommit)
-                    return draft;
+                    // A draft opened through a token of another version is not handed out through this one.
+                    return otherVersionMisses && latest.definition.version !== definition.version ? undefined : draft;
                 continue; // retired or replaced while it was acquired: follow that
             }
             const gate = this.#host.touch(documentKey(id));
@@ -160,7 +192,8 @@ export const DOCUMENT_PATCHES = [
                     continue; // staged or loaded meanwhile: follow that
                 if (stored === undefined)
                     throw new Error("Current document " + record.id + " (" + record.kind + ") cannot be read");
-                sameVersion(stored.record, stored.version);
+                if (!sameVersion(stored.record, stored.version))
+                    return undefined; // sameVersionDoc(): nothing materialized, migrated, cached or staged
                 // As host.load() caches it, at the same version, with nothing awaited between this and the staging.
                 const value = materializeDocumentValue(definition, stored.record, stored.version, stored.value);
                 loaded = { addressId: id, record: stored.record, storedVersion: stored.version, valueVersion: definition.version,
@@ -168,8 +201,8 @@ export const DOCUMENT_PATCHES = [
                 this.#host.install(loaded);
             }
             checkRecordScope(definition, loaded.record);
-            sameVersion(loaded.record, loaded.storedVersion);
-            sameVersion(loaded.record, loaded.valueVersion);
+            if (!sameVersion(loaded.record, loaded.storedVersion) || !sameVersion(loaded.record, loaded.valueVersion))
+                return undefined; // sameVersionDoc(): the cached document is left as it is, and nothing is staged
             // Staged only now, with nothing awaited since the last check: a miss or a refusal has staged nothing.
             const entry = { addressId: id, address, definition, retireOnCommit: false, target: { kind: "loaded", document: loaded } };
             entry.change = loaded.tracker.beginChange();
@@ -181,6 +214,6 @@ export const DOCUMENT_PATCHES = [
     }
     retireDoc(token, ...args) {`,
 	},
-	{ why: "type Tx.hasDoc and Tx.existingDoc (#1642, #1377)", file: `${durable}types.d.ts`, find: anchor, replace: declaration },
-	{ why: "type Transaction.hasDoc and Transaction.existingDoc (#1642, #1377)", file: `${durable}session/transaction.d.ts`, find: anchor, replace: declaration },
+	{ why: "type Tx.hasDoc, Tx.existingDoc and Tx.sameVersionDoc (#1642, #1377, #1383)", file: `${durable}types.d.ts`, find: anchor, replace: declaration },
+	{ why: "type Transaction.hasDoc, Transaction.existingDoc and Transaction.sameVersionDoc (#1642, #1377, #1383)", file: `${durable}session/transaction.d.ts`, find: anchor, replace: declaration },
 ];

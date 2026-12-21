@@ -4,8 +4,8 @@ import PiModels
 import SwiftUI
 
 /// The Teams screen (35.3–5, docs/iphone-app.md, "Teams"): the Orchestrator, then the leads in the wire's tree order,
-/// one step in per level. Rows with a current conversation open it. The interim gate still requires the preview and
-/// a live team; otherwise the screen draws nothing and goes back. New Lead's place still holds the scaffold's line.
+/// one step in per level. Rows with a current conversation open it. A project without leads shows the Orchestrator
+/// and the scaffold's line. When the preview or the project is no longer visible, the screen draws nothing and goes back.
 struct TeamsView: View {
     let projectID: String
 
@@ -17,28 +17,36 @@ struct TeamsView: View {
     }
 
     var body: some View {
-        let project = TeamsShown.project(projectID, in: session)
-        Group {
-            if let project {
+        // A kept snapshot stops being today's spend at local midnight, even without another event.
+        TimelineView(.everyMinute) { context in
+            content(at: context.date)
+        }
+    }
+
+    private func content(at date: Date) -> some View {
+        let reading = TeamsScreenReading(projectID, in: session, now: date)
+        return Group {
+            if let reading {
                 TeamsList(
-                    orchestrator: TeamsOrchestratorRow.read(projectID, tree: project, engine: session.engine),
-                    rows: TeamsScreenRow.rows(project, engine: session.engine), projectID: projectID,
-                    handoffs: TeamsHandOffs.Reading(project, projectID: projectID, agentName: { session.engine.agent($0)?.name })
+                    orchestrator: reading.orchestrator, rows: reading.leads, projectID: projectID,
+                    handoffs: reading.tree.flatMap { tree in
+                        TeamsHandOffs.Reading(tree, projectID: projectID, agentName: { session.engine.agent($0)?.name })
+                    }
                 )
+                .navigationTitle(TeamsPhoneWords.title)
+                .navigationBarTitleDisplayMode(.inline)
             } else {
                 Color.clear
             }
         }
-        .navigationTitle(TeamsPhoneWords.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: project == nil, initial: true) { _, gone in
+        .onChange(of: reading == nil, initial: true) { _, gone in
             if gone { dismiss() }
         }
     }
 }
 
 private struct TeamsList: View {
-    let orchestrator: TeamsOrchestratorRow?
+    let orchestrator: TeamsOrchestratorRow
     let rows: [TeamsScreenRow]
     let projectID: String
     let handoffs: TeamsHandOffs.Reading?
@@ -46,12 +54,10 @@ private struct TeamsList: View {
     var body: some View {
         List {
             Section {
-                if let orchestrator {
-                    if let route = orchestrator.route {
-                        NavigationLink(value: route) { TeamsRowLabel(row: orchestrator) }
-                    } else {
-                        TeamsRowLabel(row: orchestrator)
-                    }
+                if let route = orchestrator.route {
+                    NavigationLink(value: route) { TeamsRowLabel(row: orchestrator) }
+                } else {
+                    TeamsRowLabel(row: orchestrator)
                 }
                 ForEach(rows) { row in
                     TeamsLeadRow(row: row, projectID: projectID)
@@ -60,10 +66,12 @@ private struct TeamsList: View {
                 Text(TeamsPhoneWords.beingBuilt)
             }
             if let handoffs { TeamsHandOffs(reading: handoffs) }
-            TeamsLeftForYou(projectID: projectID)
-            TeamsReportsToYou(projectID: projectID)
-            TeamsPauseAll(projectID: projectID)
-            TeamsLoopNotices(projectID: projectID)
+            if !rows.isEmpty {
+                TeamsLeftForYou(projectID: projectID)
+                TeamsReportsToYou(projectID: projectID)
+                TeamsPauseAll(projectID: projectID)
+                TeamsLoopNotices(projectID: projectID)
+            }
         }
         .listStyle(.insetGrouped)
     }
@@ -114,8 +122,8 @@ private struct TeamsLeadRow: View {
     }
 }
 
-/// A row's mark and name with its marks, then its state, then today's spending (currently "—"),
-/// and the needs-you count in a badge at the end.
+/// A row's mark and name with its marks, then its state, work and wakes, then today's spending,
+/// and the needs-you count in a badge at the end. A watcher's next look is separate from its state.
 struct TeamsRowLabel<Row: TeamsRowPresentation>: View {
     let row: Row
     /// One step in, the same at every text size: at the largest, the words need the width more.
@@ -145,13 +153,16 @@ struct TeamsRowLabel<Row: TeamsRowPresentation>: View {
                             .background(.orange, in: Capsule())
                     }
                 }
-                Text(row.activity).font(.subheadline).foregroundStyle(.secondary)
-                Text(row.spend).font(.subheadline).foregroundStyle(.tertiary)
+                Text(row.activityLine).font(.subheadline).foregroundStyle(.secondary)
+                if let nextLook = row.status.nextLook {
+                    Text(verbatim: nextLook).font(.subheadline).foregroundStyle(.secondary)
+                }
+                Text(verbatim: row.spend).font(.subheadline).foregroundStyle(.tertiary)
             }
         }
         .padding(.leading, CGFloat(row.indent) * Self.step)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(row.spoken)
+        .accessibilityLabel(row.spokenLine)
     }
 
     private var name: some View {
