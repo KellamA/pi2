@@ -250,7 +250,15 @@ export const Library = defineDoc<{ conversations: Record<string, Meta> }>({
 	checkpointWhen: () => true,
 });
 
-export const Agents = defineDoc<{ agents: Record<string, AgentProfile> }>({
+export const Agents = defineDoc<{
+	agents: Record<string, AgentProfile>;
+	/**
+	 * Every id `agents.delete` took off an agent, added in the delete's own commit (#1765): no new agent is given one again,
+	 * since old conversations, schedules, notes and records may still name it (`agents.save`, `takenIds` in
+	 * agentrequests.ts). Absent in a document no engine since has deleted from; an older engine reads past it.
+	 */
+	retired?: string[];
+}>({
 	kind: "pi2.agents",
 	version: 1,
 	scope: "session",

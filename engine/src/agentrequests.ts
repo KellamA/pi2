@@ -15,6 +15,7 @@ import { validateComputer } from "./computer.ts";
 import type { Host } from "./extensions.ts";
 import type { AgentSaveOptions, FeatureParts } from "./features.ts";
 import { agents } from "./indexes.ts";
+import { Memory } from "./knowledge.ts";
 import { projectAgentFolder, projectAgentTeamFolder } from "./projectagents.ts";
 import { Projects } from "./projects.ts";
 import { folderOfferedTo, ONLY_ON_THE_MAC } from "./answers.ts";
@@ -24,9 +25,10 @@ import { SECRET_HIDDEN } from "./secrets.ts";
 import { validateReferenceFiles } from "./reference.ts";
 import { type Params, text } from "./requests.ts";
 import { type CommandRule, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
+import { Schedules } from "./schedules.ts";
 import { validateScheduleSettings } from "./selfschedule.ts";
 import { BY_APPROVAL, changedBy, listChange, ruleKey, ruleShown, settingsChanged, settingsLine } from "./settingslog.ts";
-import { ACCESS_LEVELS, type AgentProfile, Agents, type ModelRef } from "./state.ts";
+import { ACCESS_LEVELS, type AgentProfile, Agents, Library, type ModelRef } from "./state.ts";
 import { THINKING_LEVELS } from "./thinkingretry.ts";
 import { inRepository, madeWorktrees } from "./worktrees.ts";
 
@@ -124,6 +126,44 @@ function copiedSettings(original: AgentProfile, cwd: string | null, id: string):
 		toolsOn: was.toolsOn ?? [],
 		compactionTokens: was.compactionTokens ?? null,
 	};
+}
+
+/**
+ * The ids a new template may not be given as its name's slug (#1765), read in its commit: every agent's, every id
+ * `agents.delete` retired, and every id something kept still names, as one deleted before the record of retired ids
+ * came may be: a conversation's agent or carried copy (deleted conversations too), a schedule's, an agent's notes, the
+ * template or maker an agent records, and carrying over's records. Another agent given such an id would take over what
+ * names it. Only documents that exist are read, and nothing is created.
+ */
+async function takenIds(tx: Tx, doc: { agents: Record<string, AgentProfile>; retired?: string[] }): Promise<Set<string>> {
+	const taken = new Set<string>([...Object.keys(doc.agents), ...(doc.retired ?? [])]);
+	const add = (id: unknown) => { if (typeof id === "string") taken.add(id); };
+	for (const agent of Object.values(doc.agents)) {
+		add(agent.template?.id);
+		add(agent.madeBy?.agentId);
+		for (const other of agent.delegates ?? []) add(other);
+	}
+	for (const meta of Object.values((await tx.existingDoc(Library))?.conversations ?? {})) {
+		add(meta.agentId);
+		add(meta.projectAgentId);
+	}
+	for (const schedule of Object.values((await tx.existingDoc(Schedules))?.schedules ?? {})) {
+		add(schedule.agentId);
+		add(schedule.projectAgentId);
+		add(schedule.createdBy?.agentId);
+	}
+	for (const id of Object.keys((await tx.existingDoc(Memory))?.agents ?? {})) add(id);
+	const carry = (await tx.existingDoc(Projects))?.carry;
+	// Keyed by project and template, a space between them; the project's id has none.
+	for (const [pair, copyId] of Object.entries(carry?.copies ?? {})) {
+		add(pair.slice(pair.indexOf(" ") + 1));
+		add(copyId);
+	}
+	for (const queued of carry?.secrets ?? []) {
+		add(queued.templateId);
+		add(queued.copyId);
+	}
+	return taken;
 }
 
 /**
@@ -239,9 +279,12 @@ async function saveAgentAsWas(
 			} else if (taken()) throw new Error(`There is already an agent called ${name}`);
 			const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "agent";
 			// A deleted copy may still own conversations, schedules and worktrees. Never reuse its identity; nor a project
-			// agent's, whose name another project's agents may have too.
-			id = copiedRules === undefined && project === undefined ? slug : `${slug}-${randomUUID()}`;
-			for (let n = 2; doc.agents[id] !== undefined; n++) id = `${slug}-${n}`;
+			// agent's, whose name another project's agents may have too. A template takes its name's slug only while no agent
+			// has it, none had it (deleted, #1765) and nothing kept still names it; else the next number that is as free.
+			const bySlug = copiedRules === undefined && project === undefined;
+			const named = bySlug ? await takenIds(tx, doc) : undefined;
+			id = bySlug ? slug : `${slug}-${randomUUID()}`;
+			for (let n = 2; doc.agents[id] !== undefined || named?.has(id) === true; n++) id = `${slug}-${n}`;
 			agent.id = id;
 			agent.name = name;
 			agent.delegates = agent.delegates.filter((other) => other !== id);
@@ -440,6 +483,9 @@ export const agentRequests: Record<string, (params: Params, client?: Client) => 
 			const doc = await tx.doc(Agents);
 			delete doc.agents[id];
 			for (const other of Object.values(doc.agents)) other.delegates = other.delegates.filter((d) => d !== id);
+			// Retired in the same commit (#1765): its conversations, schedules and notes keep naming it, and a new agent made by
+			// the same name must not take them over.
+			if (!(doc.retired ?? []).includes(id)) doc.retired = [...(doc.retired ?? []), id];
 		}, context);
 		// What features keep for it outside its profile (its variables' values in the Keychain) goes only once the agent is
 		// gone: a refused delete keeps both. A clean-up that fails leaves at worst a value no agent has, said in the log.

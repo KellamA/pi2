@@ -16,7 +16,10 @@ import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { agents, setAgents } from "../src/indexes.ts";
 import { agentRequests, wireAgentRequests } from "../src/agentrequests.ts";
-import { Agents, type AgentVariable, starterAgents } from "../src/state.ts";
+import { Memory } from "../src/knowledge.ts";
+import { Projects } from "../src/projects.ts";
+import { Schedules } from "../src/schedules.ts";
+import { agentOf, Agents, type AgentVariable, Library, type Meta, scheduleRunsAs, starterAgents } from "../src/state.ts";
 import { agentVariables, bindCopySource, copyAgentValues, forgetCopySources, prepareVariableValues, refusal, VariableValues, type VariableObjects, variableRevisionsIn, variableRevisionsNow, variables, variablesAccount } from "../src/variables.ts";
 
 // The lead's own item, as an engine since #1756 keeps it; `legacy` the item named by its id alone, as engines before kept.
@@ -121,7 +124,7 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 	const read = (names: string[], id = lead) => commit((tx) => variableRevisionsIn(tx, id, names));
 	const prepare = (names: string[], id = lead) => prepareVariableValues(id, names);
 	const now = (names: string[], id = lead) => variableRevisionsNow(id, names);
-	return { home, restart, refresh, request, read, prepare, now, items, calls, objects, store, logs,
+	return { home, restart, refresh, request, read, prepare, now, items, calls, objects, store, logs, commit,
 		/** As carrying over queues a copy of `from`'s values (carryover.ts), in a commit of its own; `unbind`, as an engine before #1756 queued it. */
 		bind: (names: string[], to = copy, from = lead) => commit((tx) => bindCopySource(tx, from, to, names)),
 		unbind: (to = copy) => commit((tx) => forgetCopySources(tx, [to])),
@@ -758,18 +761,109 @@ test("agents.save gives a template its name's id names an incarnation of its own
 	assert.ok(uuid.test(agents[dup]!.incarnation!) && agents[dup]!.incarnation !== made, "its own, made as its identity is first recorded");
 	const sent = JSON.stringify(agentsEvent());
 	assert.ok(!sent.includes("incarnation") && !sent.includes(made), "never sent");
-	// Deleted, and another made by the same name: the same id, a new incarnation, nothing of the first.
+	// Deleted, and another made by the same name: an id of its own (#1765), a new incarnation, nothing of the first.
 	const first = (await f.accountOf(helper))!;
 	await agentRequests["agents.delete"]!({ id: helper });
 	await f.refresh();
-	assert.equal(await save({ name: "Helper" }), helper);
-	assert.ok(uuid.test(agents[helper]!.incarnation!) && agents[helper]!.incarnation !== made);
+	const again = await save({ name: "Helper" });
+	assert.notEqual(again, helper);
+	assert.ok(uuid.test(agents[again]!.incarnation!) && agents[again]!.incarnation !== made);
+	assert.equal(await f.accountOf(again), undefined);
 	assert.equal(await f.accountOf(helper), undefined);
 	assert.equal(f.items.has(first), false, "the first one's item went with it");
 	assert.ok(!JSON.stringify(f.logs).includes(made), "never logged");
 	// The starters, made again once the list of agents is lost: each a new incarnation, even made at the same moment.
 	const [one, two] = [starterAgents(5), starterAgents(5)];
 	assert.ok(one.every((agent, at) => uuid.test(agent.incarnation!) && agent.incarnation !== two[at]!.incarnation));
+});
+
+// #1765: agents.save, agents.duplicate and agents.delete as the engine answers them, on a real database, at one fixed time.
+test("a new template never takes an id deleted or still named; an edit keeps its id and an unused name its slug; copies stay opaque", async (t) => {
+	const f = await fixture(t);
+	f.wire();
+	t.mock.method(Date, "now", () => 1_000);
+	const save = async (agent: Record<string, unknown>) => {
+		const { id } = await agentRequests["agents.save"]!({ agent }) as { id: string };
+		await f.refresh();
+		return id;
+	};
+	const remove = async (id: string) => { await agentRequests["agents.delete"]!({ id }); await f.refresh(); };
+	// What a commit read, as plain values: its drafts are not to be kept past it.
+	const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+	const retired = () => f.commit(async (tx) => plain((await tx.doc(Agents)).retired ?? []));
+	const conversation = (agentId: string, extra: Partial<Meta> = {}): Meta => ({ title: "Old", createdAt: 1_000, updatedAt: 1_000, access: "ask", agentId, ...extra });
+	const schedule = (id: string, agentId: string) => ({
+		id, title: "Old", agentId, prompt: "Go", repeat: { kind: "daily" as const, hour: 9, minute: 0 }, enabled: false,
+		nextRunAt: null, lastRunAt: null, lastConversationId: null, pending: null, createdAt: 1_000,
+	});
+
+	// A name no agent has and nothing names keeps its slug; an ordinary edit, a rename too, keeps the id and the edit.
+	const helper = await save({ name: "Helper" });
+	assert.equal(helper, "helper");
+	assert.equal(await save({ id: helper, name: "Helper", description: "Edited" }), helper);
+	assert.deepEqual([agents[helper]!.name, agents[helper]!.description, agents[helper]!.createdAt], ["Helper", "Edited", 1_000]);
+	assert.equal(await save({ id: helper, name: "Helper renamed" }), helper);
+	assert.equal(await save({ id: helper, name: "Helper" }), helper);
+	assert.deepEqual(await retired(), [], "nothing retired by a save");
+
+	// Its conversation and schedule, then deleted: retired in the delete's own commit, the agent gone with it.
+	await f.commit(async (tx) => {
+		(await tx.doc(Library)).conversations["7"] = conversation(helper);
+		(await tx.doc(Schedules)).schedules["s-helper"] = schedule("s-helper", helper);
+	});
+	await remove(helper);
+	assert.deepEqual(await f.commit(async (tx) => plain([Object.hasOwn((await tx.doc(Agents)).agents, helper), (await tx.doc(Agents)).retired])), [false, [helper]]);
+
+	// The same name at the very same millisecond: an id of its own, and the old conversation and schedule run as no one.
+	const replacement = await save({ name: "Helper" });
+	assert.equal(replacement, "helper-2");
+	assert.equal(agents[replacement]!.createdAt, 1_000, "made at the same time as the first");
+	const [meta, held] = await f.commit(async (tx) => plain([(await tx.doc(Library)).conversations["7"]!, (await tx.doc(Schedules)).schedules["s-helper"]!] as const));
+	assert.equal(meta.agentId, helper, "no conversation is moved");
+	assert.equal(held.agentId, helper, "no schedule is moved");
+	assert.equal(agentOf(meta, agents), undefined);
+	assert.equal(agents[scheduleRunsAs(held, agents, () => false)], undefined);
+	// Again, with nothing naming the second: still never one retired.
+	await remove(replacement);
+	assert.equal(await save({ name: "Helper" }), "helper-3");
+	assert.deepEqual(await retired(), [helper, replacement]);
+
+	// Copies are opaque, each its own, whatever was deleted; deleting one retires it all the same.
+	const opaque = /^helper-copy(?:-2)?-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+	const copies = await Promise.all([1, 2].map(async () => (await agentRequests["agents.duplicate"]!({ id: "helper-3" }) as { id: string }).id));
+	await f.refresh();
+	assert.ok(copies.every((id) => opaque.test(id)) && copies[0] !== copies[1], copies.join());
+	await remove(copies[0]!);
+	assert.deepEqual(await retired(), [helper, replacement, copies[0]]);
+
+	// Ids deleted by an engine before the record, named by what was kept: a conversation (deleted too), a carried copy, a
+	// schedule, notes, a copy's template, carrying over's records. Each name's slug is passed by; an unnamed one is not.
+	await f.commit(async (tx) => {
+		const { conversations } = await tx.doc(Library);
+		conversations["8"] = conversation("scribe", { deleted: true });
+		conversations["9"] = conversation("lead", { projectAgentId: "porter" });
+		const { schedules } = await tx.doc(Schedules);
+		schedules["s-herald"] = schedule("s-herald", "herald");
+		schedules["s-copy"] = { ...schedule("s-copy", "lead"), projectAgentId: "usher", createdBy: { agentId: "crier", conversationId: 9 } };
+		(await tx.doc(Memory)).agents["quill"] = { enabled: true, notes: [], next: 1 };
+		const { agents: stored } = await tx.doc(Agents);
+		stored[copy]!.template = { id: "mason", copiedAt: 1, templateUpdatedAt: 1 };
+		const { carry } = await tx.doc(Projects);
+		carry.copies["p-1 tanner"] = "tanner-copy";
+		carry.secrets.push({ copyId: "weaver-copy", templateId: "weaver", names: [], tries: 0, lastError: null });
+	});
+	await f.refresh();
+	for (const name of ["Scribe", "Porter", "Herald", "Usher", "Crier", "Quill", "Mason", "Tanner", "Weaver"]) {
+		assert.equal(await save({ name }), `${name.toLowerCase()}-2`, name);
+	}
+	assert.equal(await save({ name: "Fresh" }), "fresh", "a name nothing names keeps its slug");
+
+	// The record is durable: after a restart, the deleted ids are still passed by.
+	await f.restart();
+	f.wire();
+	await remove("helper-3");
+	assert.equal(await save({ name: "Helper" }), "helper-4");
+	assert.deepEqual(await retired(), [helper, replacement, copies[0], "helper-3"]);
 });
 
 test("a profile that carries another agent's incarnation, which carrying over no longer makes, is given its own as it first records anything", async (t) => {
