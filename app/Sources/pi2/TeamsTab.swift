@@ -36,6 +36,11 @@ struct TeamsTab: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
+            // The phone's reading too: the board's lead names in headings, confirmed names or ids in what pi² saw.
+            if let projectID = model.shownProject,
+               let handoffs = TeamHandoffReading(project, projectID: projectID, agentName: { engine.agent($0)?.name }) {
+                TeamsHandOffs(reading: handoffs)
+            }
             TeamLifecycle.allControls(model: model, project: project)
             TeamLoops.notices(model: model, project: project)
             LookOverViews.section(model: model, project: project)
@@ -51,6 +56,40 @@ struct TeamsTab: View {
         if list == "pi2:\(row.id)" { return "Kept by pi²" }
         if let owner = rows.first(where: { "pi2:\($0.id)" == list }) { return "\(owner.name) · kept by pi²" }
         return list
+    }
+}
+
+/// The bounded reading already on the board. A lead's report is not a listing of the work.
+private struct TeamsHandOffs: View {
+    let reading: TeamHandoffReading
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Hand-offs open").font(.headline).accessibilityAddTraits(.isHeader)
+            ForEach(reading.rows) { row in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: row.heading).fontWeight(.semibold)
+                    if !row.title.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("in \(row.from)'s words").font(.caption).foregroundStyle(Theme.tx2)
+                            Text(verbatim: "“\(row.title)”").italic()
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                    Text("open \(Text(row.opened, style: .relative))").foregroundStyle(Theme.tx2)
+                    if row.blocked { Text("blocked").foregroundStyle(Theme.warn) }
+                    if let report = row.report { Text(verbatim: report) }
+                    if let earlier = row.earlier { Text(verbatim: earlier).foregroundStyle(Theme.tx2) }
+                    ForEach(row.evidence.indices, id: \.self) { index in
+                        Text(verbatim: row.evidence[index]).foregroundStyle(Theme.tx2)
+                    }
+                }
+            }
+            if let more = reading.more { Text(verbatim: more).foregroundStyle(Theme.tx2) }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
     }
 }
 

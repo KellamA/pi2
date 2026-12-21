@@ -211,6 +211,40 @@ try {
 	assert.equal(await c.answeredBy(chat, "hello"), "demo-1");
 	step("a conversation in no project and a chat keep their own models");
 
+	// ---- A model that ran on this Mac, no longer there (#1736): held, never passed by for another
+
+	// As stored before that hosting was removed (agents.save takes any model), and not set up here, under the same id as
+	// an endpoint's model, which must not take its place.
+	const pack: Ref = { provider: "local", modelId: "stand-in" };
+	const { id: replacement } = await c.call("endpoints.save", { name: "Replacement", baseUrl: standInUrl, api: "openai-completions", models: [{ id: "stand-in" }] });
+	await c.until("the replacement offered", () => c.events.providers.models.some((model: any) => model.provider === replacement));
+	const onEndpoint: Ref = { provider: replacement, modelId: "stand-in" };
+	// Opened again since the restart, to be sent its state.
+	await c.open(idle);
+	await c.setModel(builder, pack);
+	await c.setModel(orchestratorId, pack);
+	await c.until("both say the pack, not the default for agents", () => same(c.model(idle), pack) && same(c.model(orchestrator), pack), 60_000);
+	const asked = () => Object.values(requests).reduce((sum, n) => sum + n, 0);
+	for (const [id, message] of [[idle, "a worker's private task"], [orchestrator, "an orchestrator's private task"]] as [number, string][]) {
+		const [before, askedBefore] = [c.answers(id).length, asked()];
+		await c.call("submit", { id, text: message });
+		const ended = await c.until(`${message} ended without a model`, () => (c.state(id)?.busy === false && c.state(id)?.failure?.reason === "no_model" ? c.state(id) : undefined));
+		assert.match(ended.failure.detail, /^stand-in ran on this Mac, and is not set up here now\. pi² has not sent this to any other model\. Choose another model/);
+		assert.ok(same(c.model(id), pack), `it still says the pack: ${JSON.stringify(c.model(id))}`);
+		assert.equal(c.answers(id).length, before, "nothing answered it");
+		assert.equal(asked(), askedBefore, "no request reached the endpoint's model of the same id");
+	}
+	assert.ok(same(c.agent(builder).model, pack) && same(c.agent(orchestratorId).model, pack), "the agents keep their choice");
+	step("a project agent's model that ran on this Mac and is gone is held: a worker's and an orchestrator's message end with no request, to the default or to an endpoint's model of the same id");
+
+	// Each agent given the endpoint's model on purpose: the next message runs on it.
+	await c.setModel(builder, onEndpoint);
+	await c.setModel(orchestratorId, onEndpoint);
+	assert.equal(await c.answeredBy(idle, "now on the endpoint"), "stand-in");
+	assert.equal(await c.answeredBy(orchestrator, "orchestrating on the endpoint"), "stand-in");
+	assert.ok(same(c.model(idle), onEndpoint) && same(c.model(orchestrator), onEndpoint));
+	step("once an agent is given an endpoint's model on purpose, its conversations run on it");
+
 	// ---- Carry on with…: for that run alone
 
 	const { id: provider } = await c.call("endpoints.save", { name: "Stand-in", baseUrl: standInUrl, api: "openai-completions", models: [{ id: "stand-in" }] });
