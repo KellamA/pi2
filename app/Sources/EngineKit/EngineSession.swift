@@ -319,8 +319,8 @@ public final class EngineSession<Draft: MessageDraft> {
         }
     }
 
-    /// Tells the engine which conversations the panes show, when that changes: a model on this Mac stays loaded while a
-    /// conversation using it is shown (docs/local-models-running.md).
+    /// Tells the engine which conversations the panes show, when that changes (`conversations.shown`). The client also
+    /// keeps a shown conversation open past the idle sweep.
     public func setShown(_ ids: Set<Int>) {
         guard ids != shown else { return }
         // What was on screen until now was wanted until now.
