@@ -558,7 +558,7 @@ struct RootView: View {
             OnboardingView(model: model)
                 .interactiveDismissDisabled()
         }
-        // Which conversations are on screen, for the engine: it keeps a model on this Mac loaded while one using it is.
+        // Tell the engine which conversations are on screen, including when the window first appears.
         .onChange(of: model.shownConversations, initial: true) { _, shown in engine.setShown(shown) }
         .onChange(of: engine.hasLoadedLibrary) { _, loaded in
             // A hub's panes kept from last time whose conversations were archived or deleted since close (#657).
