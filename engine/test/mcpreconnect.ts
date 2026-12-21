@@ -896,13 +896,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			const both = { TOKEN: "new token", EXTRA: "new extra" };
 			assert.ok(given("prog").some((env) => JSON.stringify(env) === JSON.stringify(both)), JSON.stringify(given("prog")));
 			assert.ok(given("prog").every((env) => !("OTHER" in env)), "and is not given");
-			// Started again, and with other arguments: still only what was set again.
+			// Started again: still only what was set again. Saved with other arguments, it is given none of them.
 			const before = given("prog").length;
 			await servers.stop();
 			servers = await started();
 			await servers.save({ id: "prog", name: "PROG", transport: "stdio", command: process.execPath, args: [recorder, startedWith, "prog", "--other"] });
-			assert.deepEqual(given("prog").slice(before), [both, both]);
-			step("values set again one at a time, or at once, are each given alone, and one not set again never is, after a restart too");
+			assert.deepEqual([given("prog").slice(before), server("prog").variablesUnconfirmed], [[both], true]);
+			assert.match(server("prog").error!, withheld);
+			step("values set again one at a time, or at once, are each given alone, and one not set again never is, after a restart too, nor to other arguments");
 
 			// Two saves of one server with its token: the second waits for the first, and marks it before its own write, which is cut off.
 			const held = gate();
@@ -955,6 +956,132 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 
 			noAmbient(startedWith);
 			step("no program started here was given a variable of the environment the test was started with");
+		} finally {
+			await servers.stop();
+		}
+	}
+
+	// ---- A server edited to another address or program, back again, and a token entered as mcp.json fails (#1747)
+	//
+	// Stand-ins kept in memory, as above, and the recorder for programs: what is checked is which token and values each
+	// server could be given after each save, and what mcp.json holds as a token is written, or once a write of it fails.
+
+	{
+		const url = (path: string) => `http://127.0.0.1:1/${path}`;
+		const http = (id: string, more: object = {}) => ({ id, name: id.toUpperCase(), transport: "http", url: url(id), enabled: true, ...more });
+		const recorder = join(scratch, "recorder.mjs");
+		const out = join(scratch, "edited-starts");
+		const args = (id: string, ...more: string[]) => [recorder, out, id, ...more];
+		const program = (id: string, more: object = {}) =>
+			({ id, name: id.toUpperCase(), transport: "stdio", command: process.execPath, args: args(id), enabled: true, variables: [{ name: "TOKEN", set: true }], ...more });
+		const given = (id: string) => (existsSync(out) ? readFileSync(out, "utf8").split("\n").filter((line) => line !== "") : [])
+			.map((line) => JSON.parse(line) as { id: string; env: Record<string, string> }).filter((start) => start.id === id).map((start) => start.env);
+		const home = join(scratch, "edited");
+		mkdirSync(home);
+		const file = join(home, "mcp.json");
+		writeFileSync(file, JSON.stringify([
+			http("web"), http("keyed"), http("site"), http("back"), http("quiet", { tokenUnconfirmed: true, addedWithoutToken: true }), http("twice"), http("twice", { url: url("other") }),
+			program("prog"), program("swap"), program("same"), program("free", { variables: undefined }),
+		], null, "\t"));
+		const listed = new Set(["web", "keyed", "site", "back", "twice"]);
+		const values = new Map(["prog", "swap", "same"].map((id): [string, Record<string, string>] => [`mcp-variables/${id}`, { TOKEN: `old ${id}` }]));
+		const tokenReads: string[] = [];
+		const written: string[] = [];
+		let onWrite: (() => void) | undefined;
+		const credentials = {
+			list: async () => [...listed].map((id) => ({ providerId: `mcp-${id}`, type: "api_key" })),
+			read: async (id: string) => (tokenReads.push(id), { type: "api_key", key: `token of ${id}` }),
+			modify: async (id: string, change: (current: unknown) => Promise<unknown>) => {
+				written.push(id);
+				onWrite?.();
+				return change(undefined);
+			},
+			delete: async () => {},
+		};
+		const standIn = {
+			read: async (name: string) => ({ ...values.get(name) }),
+			set: async (name: string, variable: string, value: string) => void values.set(name, { ...values.get(name), [variable]: value }),
+			forget: async (name: string) => void values.delete(name),
+			remove: async () => {},
+		};
+		type Entry = { id: string; url?: string; tokenUnconfirmed?: true; variablesUnconfirmed?: true; addedWithoutToken?: true };
+		const stored = (id: string) => (JSON.parse(readFileSync(file, "utf8")) as Entry[]).filter((entry) => entry.id === id).map((entry) => [entry.url, entry.tokenUnconfirmed]);
+		const servers = new McpServers(home, credentials as never, standIn as never);
+		/** The tokens read as server `id` is connected again. */
+		const reads = async (id: string) => {
+			tokenReads.length = 0;
+			await servers.reconnect(id);
+			return [...tokenReads];
+		};
+		const withheld = /It was not started, since pi² cannot tell its variables' values were set for this program and arguments/;
+		try {
+			await servers.start();
+			const server = (id: string) => servers.list().find((s) => s.id === id)!;
+			assert.deepEqual(tokenReads.sort(), ["mcp-back", "mcp-keyed", "mcp-site", "mcp-web"]);
+			assert.deepEqual(["prog", "swap", "same", "free"].map(given), [[{ TOKEN: "old prog" }], [{ TOKEN: "old swap" }], [{ TOKEN: "old same" }], [{}]]);
+
+			// Moved without its token, and back: never sent the token again. Unchanged: sent it as before.
+			await servers.save({ id: "web", name: "WEB", transport: "http", url: url("elsewhere") });
+			assert.deepEqual([stored("web"), await reads("web"), server("web").tokenNeedsEntry], [[[url("elsewhere"), true]], [], true]);
+			await servers.save({ id: "web", name: "WEB", transport: "http", url: url("web") });
+			assert.deepEqual([stored("web"), await reads("web")], [[[url("web"), true]], []]);
+			await servers.save({ id: "keyed", name: "Keyed renamed", transport: "http", url: ` ${url("keyed")} ` });
+			assert.deepEqual([stored("keyed"), await reads("keyed"), server("keyed").hasToken], [[[url("keyed"), undefined]], ["mcp-keyed"], true]);
+			// Run as a program meanwhile, then back at the same address; an id stored twice; a keyless one moved stays keyless.
+			await servers.save({ id: "back", name: "BACK", transport: "stdio", command: process.execPath, args: args("back") });
+			await servers.save({ id: "back", name: "BACK", transport: "http", url: url("back") });
+			await servers.save({ id: "twice", name: "TWICE", transport: "http", url: url("twice") });
+			await servers.save({ id: "quiet", name: "QUIET", transport: "http", url: url("loud") });
+			assert.deepEqual([stored("back"), await reads("back"), stored("twice"), await reads("twice"), stored("quiet"), await reads("quiet")],
+				[[[url("back"), true]], [], [[url("twice"), true]], [], [[url("loud"), true]], []]);
+			assert.deepEqual([server("back").tokenNeedsEntry, server("quiet").tokenNeedsEntry, server("quiet").tokenMayNeedEntry], [true, undefined, undefined]);
+			step("a server saved at another address, by way of a program or back, or under an id stored twice, is sent no token; one unchanged is, and a keyless one stays so");
+
+			// A token entered with a new address: the server is marked at its old one, on disk, before the token is written.
+			let asWritten: unknown;
+			onWrite = () => (asWritten = stored("keyed"));
+			await servers.save({ id: "keyed", name: "KEYED", transport: "http", url: url("moved"), token: "entered" });
+			assert.deepEqual([asWritten, stored("keyed"), await reads("keyed")], [[[url("keyed"), true]], [[url("moved"), undefined]], ["mcp-keyed"]]);
+			// The same, with mcp.json not to be written once the token is: the old address stays marked, on disk and here.
+			let before = "";
+			onWrite = () => {
+				before = readFileSync(file, "utf8");
+				rmSync(file);
+				mkdirSync(file);
+			};
+			await assert.rejects(servers.save({ id: "keyed", name: "KEYED", transport: "http", url: url("third"), token: "lost" }), /EISDIR/);
+			onWrite = undefined;
+			rmSync(file, { recursive: true });
+			writeFileSync(file, before);
+			assert.deepEqual([stored("keyed"), server("keyed").url, server("keyed").tokenNeedsEntry, await reads("keyed")], [[[url("moved"), true]], url("moved"), true, []]);
+			// And with mcp.json not to be written at all: no token is written, and the server is as it was.
+			written.length = 0;
+			before = readFileSync(file, "utf8");
+			rmSync(file);
+			mkdirSync(file);
+			await assert.rejects(servers.save({ id: "site", name: "SITE", transport: "http", url: url("newsite"), token: "never" }), /EISDIR/);
+			await assert.rejects(servers.save({ id: "site", name: "SITE", transport: "http", url: url("newsite") }), /EISDIR/);
+			rmSync(file, { recursive: true });
+			writeFileSync(file, before);
+			assert.deepEqual([written, server("site").url, server("site").hasToken, await reads("site")], [[], url("site"), true, ["mcp-site"]]);
+			step("a token entered for a new address is written only once the old one is marked on disk, and a save mcp.json does not keep changes nothing");
+
+			// Programs: other arguments, back again, or by way of a URL: given none of the values until one is set again.
+			await servers.save({ id: "prog", name: "PROG", transport: "stdio", command: process.execPath, args: args("prog", "--other") });
+			assert.deepEqual([given("prog").length, server("prog").variablesUnconfirmed, server("prog").variables], [1, true, [{ name: "TOKEN", set: false }]]);
+			assert.match(server("prog").error!, withheld);
+			await servers.save({ id: "prog", name: "PROG", transport: "stdio", command: process.execPath, args: args("prog") });
+			await servers.save({ id: "swap", name: "SWAP", transport: "http", url: url("swap") });
+			await servers.save({ id: "swap", name: "SWAP", transport: "stdio", command: process.execPath, args: args("swap") });
+			assert.deepEqual([given("prog").length, given("swap").length, server("prog").variablesUnconfirmed, server("swap").variablesUnconfirmed], [1, 1, true, true]);
+			await servers.setVariable("prog", "TOKEN", "new prog");
+			assert.deepEqual([given("prog").at(-1), server("prog").variablesUnconfirmed], [{ TOKEN: "new prog" }, undefined]);
+			// Unchanged, or with no value listed: started as before.
+			await servers.save({ id: "same", name: "Same renamed", transport: "stdio", command: ` ${process.execPath} `, args: [...args("same"), ""] });
+			await servers.save({ id: "free", name: "FREE", transport: "stdio", command: process.execPath, args: args("free", "--other") });
+			assert.deepEqual([given("same"), given("free"), server("same").variablesUnconfirmed, server("free").variablesUnconfirmed], [[{ TOKEN: "old same" }, { TOKEN: "old same" }], [{}, {}], undefined, undefined]);
+			noAmbient(out);
+			step("a program saved with other arguments, back again or by way of a URL, is given no value until one is set again; one unchanged, or with none, is as before");
 		} finally {
 			await servers.stop();
 		}
