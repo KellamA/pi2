@@ -751,6 +751,20 @@ try {
 	assert.deepEqual([subscription?.found, subscription?.new, subscription?.hidden], ["refresh", true, false]);
 	assert.equal(JSON.parse(readFileSync(settingsPath, "utf8")).hiddenModels?.["openai-codex"], undefined);
 	step("the wired startup round does not hold the greeting, logs a listing refusal once, and skips an unconfirmed key");
+
+	// A conversation on that endpoint stops before anything is sent, and says what to do; one on an endpoint whose key is
+	// its own still runs with it (#1745).
+	const sentBefore = asked.length;
+	const { id: stale } = await client.call("conversation.create", { chat: true, model: { provider: unconfirmed, modelId: "initial" } });
+	await client.call("conversation.open", { id: stale });
+	await client.call("submit", { id: stale, text: "hello" });
+	assert.match((await client.ended(stale, 1)).state.failure?.detail ?? "", /pi² could not save this endpoint's key\. Save the endpoint with its key again\./);
+	const { id: own } = await client.call("conversation.create", { chat: true, model: { provider: daily, modelId: "initial" } });
+	await client.call("conversation.open", { id: own });
+	await client.call("submit", { id: own, text: "hello" });
+	assert.equal((await client.ended(own, 1)).state.failure, null);
+	assert.deepEqual(asked.slice(sentBefore).filter((a) => a.method === "POST").map((a) => [a.url, a.authorization]), [["/daily/responses", `Bearer ${refreshKey}`]]);
+	step("a conversation on an endpoint whose key could not be confirmed sends nothing and says so; another endpoint's runs");
 	client.close();
 	await stop(engine);
 	finishDaily = undefined;

@@ -228,6 +228,13 @@ const credentials = new class extends InMemoryCredentialStore {
 }();
 const open = () => new Providers(home, credentials, () => "device", { builtins: standIns });
 let providers = open();
+/** A model request as a conversation makes one (#1745): what it ended with, and where it went with which key, if anywhere. */
+const run = async (target: Providers, provider: string, id: string) => {
+	const before = asked.length;
+	const answer = await target.models.complete(target.models.getModel(provider, id)!, { messages: [{ role: "user", content: "fixture", timestamp: 0 }] });
+	return { error: answer.errorMessage ?? "", sent: asked.slice(before).filter((a) => !a.path.endsWith("/models")).map((a) => [a.path, a.headers.authorization]) };
+};
+const unconfirmedKey = /pi² could not save this endpoint's key\. Save the endpoint with its key again\./;
 
 // What settings say of each provider.
 await credentials.modify("openai-codex", async () => ({ type: "oauth", access: token, refresh: "r", expires: Date.now() + 3_600_000 }));
@@ -716,10 +723,15 @@ try {
 		duringSave = providers.refresh({ id: endpoint.id });
 		await turn();
 		assert.equal(asked.length, 0, "refresh must not ask while the paired config and key are being saved");
+		const during = await run(providers, endpoint.id, "already");
+		assert.match(during.error, unconfirmedKey);
+		assert.equal(asked.length, 0, "nor a model request, to either address with either key");
 	} finally { keyWrite = undefined; pendingKey.release.resolve(); }
 	const saved = await save;
 	await duringSave!;
 	assert.deepEqual(asked.map((a) => [a.path, a.headers.authorization]), [["/endpoint-edited/v1/models", "Bearer endpoint-new-fixture-key"]]);
+	assert.deepEqual((await run(providers, endpoint.id, "already")).sent, [["/endpoint-edited/v1/chat/completions", "Bearer endpoint-new-fixture-key"]]);
+	step("a model request waits for no save: refused while the address and key are saved together, then sent with both");
 	assert.deepEqual(saved.models.map((m) => [m.found, m.new, m.unlisted, m.maxTokens, m.thinkingLevels]), [[undefined, undefined, undefined, undefined, undefined], ["refresh", undefined, true, 500, ["off", "high"]]]);
 	assert.equal((await row("endpoint-fresh"))?.name, "Edited endpoint model");
 	assert.throws(() => providers.removeModel(endpoint.id, "already"), /was not added by hand/);
@@ -743,6 +755,9 @@ try {
 		asked.length = 0;
 		assert.deepEqual(resultOf(await providers.refreshStored(), endpoint.id), skipped);
 		assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [skipped]);
+		const stale = await run(providers, endpoint.id, "already");
+		assert.match(stale.error, unconfirmedKey);
+		assert.deepEqual(stale.sent, [], "no model request goes with a key whose replacement failed, after a restart too");
 		assert.equal(asked.some((a) => a.path === "/endpoint/v1/models"), false);
 		const listed = (await providers.listProviders()).find((p) => p.id === endpoint.id)!;
 		assert.equal(Object.hasOwn(listed.endpoint!, "keyUnconfirmed"), false);
@@ -753,9 +768,12 @@ try {
 	asked.length = 0;
 	assert.equal(storedEndpoint().keyUnconfirmed, true);
 	assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [skipped]);
+	assert.match((await run(providers, endpoint.id, "already")).error, unconfirmedKey, "a key written by itself does not vouch for the address");
 	assert.equal(asked.length, 0);
 	await providers.saveEndpoint(changedEndpoint);
 	assert.equal(Object.hasOwn(storedEndpoint(), "keyUnconfirmed"), false);
+	assert.deepEqual((await run(providers, endpoint.id, "already")).sent, [["/endpoint-edited/v1/chat/completions", "Bearer endpoint-new-fixture-key"]], "saving it again with its key is the retry");
+	asked.length = 0;
 	const forgedSet = { ...changedEndpoint, key: undefined, keyUnconfirmed: true };
 	await providers.saveEndpoint(forgedSet);
 	assert.equal(Object.hasOwn(storedEndpoint(), "keyUnconfirmed"), false);
@@ -789,6 +807,35 @@ try {
 	await providers.saveEndpoint(changedEndpoint);
 	assert.equal(Object.hasOwn(storedEndpoint(), "keyUnconfirmed"), false);
 	step("endpoint keys stay unconfirmed after a restart until a key save succeeds");
+
+	// A key changed by itself (providers.setKey from either client): no request goes with it while it is written, and one
+	// whose write failed is used for nothing until the endpoint is saved with its key again, after a restart too.
+	const changing = gate();
+	keyWrite = changing;
+	const direct = providers.setKey(endpoint.id, "endpoint-direct-fixture-key");
+	try {
+		await changing.started.promise;
+		const during = await run(providers, endpoint.id, "already");
+		assert.match(during.error, /This endpoint's key is being changed\. Try again once it is saved\./);
+		assert.deepEqual(during.sent, []);
+		assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [waitFailed]);
+	} finally { keyWrite = undefined; changing.release.resolve(); }
+	await direct;
+	assert.deepEqual((await run(providers, endpoint.id, "already")).sent, [["/endpoint-edited/v1/chat/completions", "Bearer endpoint-direct-fixture-key"]]);
+	keyWriteError = new Error("credential fixture write failed");
+	try {
+		await assert.rejects(providers.setKey(endpoint.id, "endpoint-lost-fixture-key"), /credential fixture write failed/);
+	} finally { keyWriteError = undefined; }
+	assert.equal(storedEndpoint().keyUnconfirmed, true);
+	assert.match((await run(providers, endpoint.id, "already")).error, unconfirmedKey);
+	providers = setup();
+	const lost = await run(providers, endpoint.id, "already");
+	assert.match(lost.error, unconfirmedKey);
+	assert.deepEqual(lost.sent, []);
+	assert.deepEqual((await providers.refresh({ id: endpoint.id })).providers, [skipped]);
+	await providers.saveEndpoint(changedEndpoint);
+	assert.deepEqual((await run(providers, endpoint.id, "already")).sent, [["/endpoint-edited/v1/chat/completions", "Bearer endpoint-new-fixture-key"]]);
+	step("a key written by itself is used by no request while it is written, nor after its write failed, until saved again");
 
 	providers = setup(10);
 	const stuck = gate();
@@ -845,15 +892,19 @@ try {
 			assert.equal(row.keyUnconfirmed, true);
 			assert.equal(lines.filter((line) => line === "pi² could not clear a previous key for the new endpoint; refresh will skip it.").length, 1);
 			assert.equal(lines.some((line) => line.includes(oldKeyValue)), false);
+			const refused = await run(providers, reusedId, "already");
+			assert.match(refused.error, unconfirmedKey);
+			assert.deepEqual(refused.sent, [], "nor is a model request sent with the key left under the id");
 		} else {
 			assert.equal(await credentials.read(reusedId), undefined);
 			assert.equal(daily, undefined, "a keyless endpoint is not asked by itself");
 			assert.equal(manual.outcome, "same");
 			assert.deepEqual(requests.map((a) => [a.headers.authorization, a.headers["x-api-key"]]), [[undefined, undefined]]);
+			assert.deepEqual((await run(providers, reusedId, "already")).sent, [["/reused/v1/chat/completions", "Bearer no-key"]], "a keyless endpoint's model is asked without a key");
 		}
 		await providers.removeEndpoint(reusedId);
 	}
-	step("a new keyless endpoint never refreshes with the key left under a reused id");
+	step("a new keyless endpoint never refreshes or runs with the key left under a reused id");
 
 	// An endpoint's own settings for each model: context size, pictures and thinking, from the person or its server.
 	{
@@ -1192,6 +1243,95 @@ try {
 		step("an endpoint saved under local is never offered, asked, edited or sent its key; the person's other endpoints are as they were");
 	} finally {
 		rmSync(reservedHome, { recursive: true, force: true });
+	}
+
+	// Endpoints stored, by hand or restored from elsewhere, under an id that is not theirs to have (#1745): one id twice,
+	// with a malformed twin and with two readable ones, and a built-in provider's and the demo's ids. A key is stored under
+	// the id alone, so none of them may be offered, asked or sent one; the person's own endpoint goes on as it was.
+	const twinsHome = mkdtempSync(join(tmpdir(), "pi2-lists-twins-"));
+	try {
+		const file = join(twinsHome, "endpoints.json");
+		const stored = [
+			{ id: "custom-twin", name: "Twin", baseUrl: `${origin}/twin-a/v1`, api: "openai-completions", models: [{ id: "twin-1" }] },
+			{ id: "custom-twin", name: "Twin", baseUrl: `${origin}/twin-b/v1`, api: "carrier-pigeon", models: [] },
+			{ id: "custom-pair", name: "Pair A", baseUrl: `${origin}/pair-a/v1`, api: "openai-completions", models: [{ id: "pair-1" }] },
+			{ id: "custom-kept", name: "Kept", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "kept-1" }] },
+			{ id: "custom-pair", name: "Pair B", baseUrl: `${origin}/pair-b/v1`, api: "openai-completions", models: [{ id: "pair-1" }], keyUnconfirmed: true },
+			{ id: "anthropic", name: "Not Anthropic", baseUrl: `${origin}/not-anthropic/v1`, api: "anthropic-messages", models: [{ id: "claude-opus-5-5" }] },
+			{ id: "demo", name: "Not the demo", baseUrl: `${origin}/not-demo/v1`, api: "openai-completions", models: [{ id: "demo-1" }] },
+		];
+		writeFileSync(file, JSON.stringify(stored));
+		const written = readFileSync(file, "utf8");
+		const touched: string[] = [];
+		const keys = new class extends InMemoryCredentialStore {
+			override async delete(...args: Parameters<InMemoryCredentialStore["delete"]>) {
+				touched.push(`delete ${args[0]}`);
+				return super.delete(...args);
+			}
+
+			override async modify(...args: Parameters<InMemoryCredentialStore["modify"]>) {
+				touched.push(`modify ${args[0]}`);
+				return super.modify(...args);
+			}
+		}();
+		const fixtureKeys: Record<string, string> = { "custom-twin": "twin-fixture-key", "custom-pair": "pair-fixture-key", "custom-kept": "kept-fixture-key", anthropic: "anthropic-own-fixture-key" };
+		for (const [id, key] of Object.entries(fixtureKeys)) await keys.modify(id, async () => ({ type: "api_key", key }));
+		touched.length = 0;
+		const logged: string[] = [];
+		const openTwins = () => new Providers(twinsHome, keys, () => "device", { builtins: standIns, log: (...parts) => logged.push(parts.join(" ")), hideNewModels: () => {} });
+		let twins = openTwins();
+		const extra: string[] = [];
+		const guarded = async () => {
+			assert.equal(twins.models.getModel("custom-twin", "twin-1"), undefined);
+			assert.equal(twins.models.getModel("custom-pair", "pair-1"), undefined);
+			assert.equal(twins.models.getModel("demo", "demo-1")?.baseUrl.startsWith(origin), false, "the demo model is its own");
+			assert.equal(twins.models.getModel("anthropic", "claude-opus-5-5")?.baseUrl, `${origin}/anthropic`, "the built-in provider is its own");
+			const rows = await twins.listProviders();
+			assert.deepEqual(rows.filter((row) => row.kind === "custom").map((row) => [row.id, row.endpoint?.baseUrl]).sort(), [["custom-kept", `${origin}/keyless/v1`], ...extra.map((id) => [id, `${origin}/keyless/v1`])].sort());
+			assert.equal(rows.find((row) => row.id === "anthropic")?.kind, "builtin");
+			asked.length = 0;
+			for (const id of ["custom-twin", "custom-pair"]) assert.deepEqual((await twins.refresh({ id })).providers, []);
+			await twins.refresh();
+			await twins.refreshStored();
+			for (const id of ["custom-twin", "custom-pair"]) {
+				const twin = { ...twins.models.getModel("custom-kept", "kept-1")!, provider: id, baseUrl: `${origin}/twin-a/v1` };
+				const answer = await twins.models.complete(twin, { messages: [{ role: "user", content: "fixture", timestamp: 0 }] });
+				assert.match(answer.errorMessage ?? "", new RegExp(`Unknown provider: ${id}`));
+			}
+			const kept = await run(twins, "custom-kept", "kept-1");
+			assert.deepEqual(kept.sent, [["/keyless/v1/chat/completions", "Bearer kept-fixture-key"]], "the person's own endpoint is asked with its own key");
+			const sentWith = asked.map((request) => [request.path, request.headers.authorization ?? request.headers["x-api-key"]]);
+			assert.ok(!sentWith.some(([path]) => /^\/(twin|pair|not-anthropic|not-demo)-?/.test(String(path))), `nothing is sent to a stored address under a guarded id: ${JSON.stringify(sentWith)}`);
+			assert.ok(!sentWith.some(([, key]) => /twin-fixture-key|pair-fixture-key/.test(String(key))), "nor any key stored under a guarded id");
+			assert.ok(sentWith.filter(([, key]) => String(key).includes("anthropic-own-fixture-key")).every(([path]) => String(path).startsWith("/anthropic/")), "the built-in key goes to its own provider alone");
+			assert.deepEqual(touched, [], "no key under any id was written or cleared");
+			for (const [id, key] of Object.entries(fixtureKeys)) assert.deepEqual(await keys.read(id), { type: "api_key", key });
+		};
+		await guarded();
+		assert.equal(readFileSync(file, "utf8"), written, "the file is not rewritten as it loads");
+		for (const line of ["custom-twin, which is stored for more than one endpoint", "custom-pair, which is stored for more than one endpoint", "anthropic, which is a provider pi² has", "demo, which is a provider pi² has"]) {
+			assert.ok(logged.some((entry) => entry.includes(line)), `said in the log: ${line}`);
+		}
+		step("a stored endpoint under an id stored twice, a malformed twin's too, or a provider's own id is not offered, asked or sent a key");
+
+		for (const id of ["custom-twin", "custom-pair", "anthropic", "demo"]) {
+			await assert.rejects(twins.saveEndpoint({ id, name: "Edited", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "m" }], key: "edit-fixture-key" }), new RegExp(`Unknown endpoint: ${id}`));
+			await assert.rejects(twins.removeEndpoint(id), new RegExp(`Unknown endpoint: ${id}`));
+		}
+		const added = await twins.saveEndpoint({ name: "Twin", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "kept-1" }] });
+		const pair = await twins.saveEndpoint({ name: "Pair", baseUrl: `${origin}/keyless/v1`, api: "openai-completions", models: [{ id: "kept-1" }] });
+		assert.deepEqual([added.id, pair.id], ["custom-twin-2", "custom-pair-2"], "a new endpoint is never given a withheld id, nor its key");
+		extra.push(added.id, pair.id);
+		assert.deepEqual(touched.filter((entry) => !entry.endsWith("-2")), []);
+		touched.length = 0;
+		const saved = JSON.parse(readFileSync(file, "utf8")) as unknown[];
+		assert.deepEqual(saved.slice(-6), [stored[0], stored[1], stored[2], stored[4], stored[5], stored[6]], "what was left out stays in the file as it was");
+		twins = openTwins();
+		await guarded();
+		assert.deepEqual((await run(twins, added.id, "kept-1")).sent, [["/keyless/v1/chat/completions", "Bearer no-key"]]);
+		step("edits and removals of a withheld id are refused, new endpoints take ids of their own, and a restart withholds the same");
+	} finally {
+		rmSync(twinsHome, { recursive: true, force: true });
 	}
 } finally {
 	standIn.close();
