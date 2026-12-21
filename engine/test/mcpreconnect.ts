@@ -8,7 +8,7 @@
 // replaced copy may run, which is what one check is about.
 
 import assert from "node:assert/strict";
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -28,6 +28,23 @@ const startsFile = join(scratch, "starts");
 function step(name: string): void {
 	console.log(`ok  ${name}`);
 }
+/**
+ * The values of MCP servers' variables, kept in memory (#1747). Every McpServers made in this process is given this or a
+ * stand-in of its own, even one with no variables to read: the default keeps them in the Keychain service this process
+ * names, which with no PI2_KEYCHAIN_SERVICE set is the person's own.
+ */
+function valuesInMemory() {
+	const kept = new Map<string, Record<string, string>>();
+	return {
+		read: async (account: string) => ({ ...kept.get(account) }),
+		set: async (account: string, name: string, value: string) => void kept.set(account, { ...kept.get(account), [name]: value }),
+		forget: async (account: string) => void kept.delete(account),
+		remove: async (account: string, name: string) => {
+			const { [name]: _gone, ...rest } = kept.get(account) ?? {};
+			kept.set(account, rest);
+		},
+	};
+}
 const alive = (pid: number): boolean => {
 	try {
 		process.kill(pid, 0);
@@ -43,7 +60,8 @@ function starts(name?: string): { name: string; pid: number }[] {
 
 // The test server. `node server.mjs <name> <starts file> <slow file>`: says it started, answers `initialize` only while
 // the slow file is not there, then answers `env` with its process number, and `hold` once the file named in its
-// arguments is there (saying first, in the file `held`, that it holds).
+// arguments is there (saying first, in the file `held`, that it holds). It ends as soon as its stdin closes, even while
+// it holds a call: when what started it closes the connection, or exits however it ends.
 const serverPath = join(scratch, "server.mjs");
 writeFileSync(
 	serverPath,
@@ -76,7 +94,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		when(() => existsSync(message.params.arguments.gate), () => text(message.id, "held by " + process.pid));
 	}
 	else if (message.id !== undefined) reply(message.id, {});
-});
+}).on("close", () => process.exit(0));
 `,
 );
 
@@ -189,8 +207,9 @@ try {
 			delete: async () => {},
 		};
 		const stored = () => marks(readFileSync(join(home, "mcp.json"), "utf8"));
+		const values = valuesInMemory();
 		const started = async () => {
-			const servers = new McpServers(home, credentials as never);
+			const servers = new McpServers(home, credentials as never, values as never);
 			await servers.start();
 			return servers;
 		};
@@ -467,8 +486,9 @@ try {
 			delete: async () => {},
 		};
 		const stored = (id: string) => (JSON.parse(readFileSync(join(home, "mcp.json"), "utf8")) as Entry[]).find((entry) => entry.id === id)!;
+		const values = valuesInMemory();
 		const started = async () => {
-			const servers = new McpServers(home, credentials as never);
+			const servers = new McpServers(home, credentials as never, values as never);
 			await servers.start();
 			return servers;
 		};
@@ -587,8 +607,9 @@ try {
 			},
 			delete: async () => {},
 		};
+		const values = valuesInMemory();
 		const started = async () => {
-			const servers = new McpServers(home, credentials as never);
+			const servers = new McpServers(home, credentials as never, values as never);
 			await servers.start();
 			return servers;
 		};
@@ -1002,7 +1023,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		mkdirSync(home);
 		writeFileSync(join(home, "mcp.json"), JSON.stringify([serverConfig("a", "A"), serverConfig("b", "B"), serverConfig("c", "C")]));
 		const credentials = { list: async () => [], read: async () => undefined, modify: async () => {}, delete: async () => {} };
-		const servers = new McpServers(home, credentials as never);
+		const servers = new McpServers(home, credentials as never, valuesInMemory() as never);
 		const logged: string[] = [];
 		servers.log = (...parts) => void logged.push(parts.join(" "));
 		const server = (id: string) => servers.list().find((s) => s.id === id)!;
@@ -1133,14 +1154,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	writeFileSync(join(home, "mcp.json"), JSON.stringify([serverConfig("e", "E")]));
 	// The engine's whole environment, named here rather than inherited (#1747): no key, token, proxy, Node option or other
 	// setting of the shell that ran the test reaches it, nor the servers it starts. HOME is the real one, through which the
-	// test Keychain service is found; PATH the system's own; TMPDIR this process's, so that the engine's socket is where
-	// this test looks; PI2_RUN, when set, so that what started the test can still stop what it leaves. The engine takes
+	// test Keychain service is found; PATH the system's own; TMPDIR the temporary folder this test uses, as tmpdir() names it,
+	// set even when the shell that ran the test set none; PI2_RUN, when set, so that what started the test can still stop what it leaves. The engine takes
 	// changes to what the person set only from its app's connection (#513): this test's connection stands for the app's,
 	// as the tests that answer for the person already do (#504), through a stand-in given to this engine alone.
 	const environment: NodeJS.ProcessEnv = {
 		HOME: process.env.HOME,
 		PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
-		TMPDIR: process.env.TMPDIR,
+		TMPDIR: tmpdir(),
 		PI2_RUN: process.env.PI2_RUN,
 		PI2_AWAKE_PROGRAM: awakeStandIn(),
 		PI2_AWAKE_POWER: "ac",
@@ -1232,10 +1253,8 @@ net.Socket.prototype.connect = function (...args) {
 	}
 	const reached = socketPathFor(join(scratch, "home"));
 	if (reached !== join(scratch, "home", "engine.sock")) rmSync(join(reached, ".."), { force: true });
-	// Had a check failed part-way, a test server could be left: stop any that is still this test's own.
-	for (const { pid } of starts()) {
-		if (spawnSync("/bin/ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).stdout.includes(serverPath)) process.kill(pid, "SIGKILL");
-	}
+	// A test server left running by a check that failed part-way ends by itself once its stdin closes: when the McpServers
+	// above are stopped, the engine stopped above exits, or this process does. None is signalled by a number written down.
 	rmSync(scratch, { recursive: true, force: true });
 }
 
