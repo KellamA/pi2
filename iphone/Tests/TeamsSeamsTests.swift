@@ -7,7 +7,10 @@ import SwiftUI
 import Testing
 @testable import pi2
 
+/// Serialized: two of its tests install `ReadLines`, a probe of static state, and each awaits the test Mac's channel, so
+/// on the main actor they would interleave and one's `watch` would clear what the other read.
 @MainActor
+@Suite(.serialized)
 struct TeamsSeamsTests {
     #if DEBUG
     @Test func launchRoutesCarryExactPayloads() throws {
@@ -442,6 +445,7 @@ struct TeamsSeamsTests {
         let phone = try await AppStartTests.pairedPhone()
         defer { phone.stop() }
         let engine = phone.session.engine
+        defer { ReadLines.stop() }
         let lines = EngineReadingsLines(phone.mac)
         phone.link.didPair(phone.record)
         #expect(await Wait.until { phone.link.steps.contains(.outboxSent) && engine.projects.count == 2 })
@@ -519,6 +523,7 @@ struct TeamsSeamsTests {
         let phone = try await AppStartTests.pairedPhone()
         defer { phone.stop() }
         let engine = phone.session.engine
+        defer { ReadLines.stop() }
         let shown = try Self.read(Self.shown)
         let lines = EngineReadingsLines(phone.mac, kinds: ["teams", "wakes"])
         func counts() -> [Int]? { engine.leadWakeCounts?["7"].map { [$0.thisHour, $0.today] } }
@@ -710,13 +715,30 @@ private enum ReadLines: EngineProbe {
     private static var transport: () -> ObjectIdentifier? = { nil }
     private static var read: [(kind: String, transport: ObjectIdentifier?)] = []
     private static var methods: [Int: String] = [:]
+    /// The engine watched, and how to give it back the probe it had before.
+    private static var watched: (engine: ObjectIdentifier, release: () -> Void)?
 
-    /// From now on, `engine`'s lines, and nothing read before.
+    /// From now on, `engine`'s lines, and nothing read before. An engine watched before, if another, is given back its
+    /// own probe first, so that no two engines feed the one record.
     static func watch<Draft>(_ engine: EngineSession<Draft>) {
+        if let watched, watched.engine != ObjectIdentifier(engine) { stop() }
+        if watched == nil {
+            let before = engine.probe
+            watched = (ObjectIdentifier(engine), { [weak engine] in engine?.probe = before })
+        }
         transport = { [weak engine] in engine?.transport.map { ObjectIdentifier($0) } }
         read = []
         methods = [:]
         engine.probe = ReadLines.self
+    }
+
+    /// Gives the watched engine back its own probe and forgets everything read.
+    static func stop() {
+        watched?.release()
+        watched = nil
+        transport = { nil }
+        read = []
+        methods = [:]
     }
 
     static func kinds(on transport: ObjectIdentifier) -> [String] { read.filter { $0.transport == transport }.map(\.kind) }
