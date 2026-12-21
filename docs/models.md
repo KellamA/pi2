@@ -62,9 +62,9 @@ pi² keeps the models added by ID, and those a refresh added, in `added-models.j
 
 - The provider's own models still work, and so do the models you added to any other provider whose list pi² can read. A model of that list that pi² can read is used, and anything beside it that it cannot read is kept as it is.
 - **Add a Model by ID…**, **Remove** and **Refresh Models**, the daily refresh among them, change nothing for that provider, and its **Models…** says why: pi² cannot read the list it saved of the models added to it.
-- A model of that provider that pi² cannot find in its own list might be one you added, so pi² holds wherever it was chosen, as above. Nothing is sent to another model in its place, on the Mac or on a paired iPhone, until you choose another.
+- A model of that provider that pi² cannot find in its own list might be one you added, or might not: pi² cannot tell, so it holds it wherever it was chosen, as above, without saying it was added by hand. A conversation or side chat on it stops before anything is sent, says that pi² cannot read that list and so cannot check the model, and that nothing was sent to another model, and asks you to choose another. Nothing is sent to another model in its place, on the Mac or on a paired iPhone, until you choose another.
 
-To set it right, quit pi², then put the file back from a backup, or move it out of the data folder to remove every model you added, and start pi² again. pi² also reads the file again before it changes it, so a list put right while it runs is used from the next change, such as adding a model.
+Keep the file: it may still hold the models you added. To set it right, quit pi² and make a copy of the file as it is, somewhere outside the data folder. Then put back a copy pi² can read from a backup, or correct the copy in the data folder by hand, and start pi² again. pi² also reads the file again before it changes it, so a list put right while it runs is used from the next change, such as adding a model.
 
 The orchestrator's model and thinking level are also in its project's bar, and on the project's Settings tab. Chat mode has its own default, in **Settings › Chat** ([chat.md](chat.md)).
 
