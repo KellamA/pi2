@@ -14,7 +14,8 @@
       "createdAt": 1765000100000, "updatedAt": 1765000310000, "closedAt": null,
       "refs": [
         {"list": "gh:example/screens", "number": 7}, {"list": "pi2:p1", "number": 8},
-        {"list": "pi2:p1", "number": 9}, {"list": "pi2:p1", "number": 10}
+        {"list": "pi2:p1", "number": 9}, {"list": "pi2:p1", "number": 10},
+        {"list": "pi2:p1", "number": 11}, {"list": "pi2:t-b531621d-f6d3-48d4-8ce2-183ff63edb8b", "number": 12}
       ],
       "thread": ["m2", "m6", "m7", "m8"], "earlierMessages": 1,
       "messages": [
@@ -31,7 +32,9 @@
         ]},
         {"ref": {"list": "pi2:p1", "number": 8}, "state": "open", "at": null, "pulls": []},
         {"ref": {"list": "pi2:p1", "number": 9}, "state": "in_progress", "at": 1764800000000, "pulls": []},
-        {"ref": {"list": "pi2:p1", "number": 10}, "state": "unknown", "at": null, "pulls": []}
+        {"ref": {"list": "pi2:p1", "number": 10}, "state": "unknown", "at": null, "pulls": []},
+        {"ref": {"list": "pi2:p1", "number": 11}, "state": "in_progress", "at": 1765000250000, "pulls": []},
+        {"ref": {"list": "pi2:t-b531621d-f6d3-48d4-8ce2-183ff63edb8b", "number": 12}, "state": "open", "at": 1765000250000, "pulls": []}
       ]
     },
     {
@@ -50,6 +53,30 @@
         {"id": "m0", "kind": "message", "text": "Close the old check.", "textBy": "agent", "at": 1764999900000, "given": null},
         {"id": "m12", "kind": "report", "text": "Closed.", "textBy": "agent", "outcome": "done", "at": 1765000270000, "given": null}
       ]
+    },
+    {
+      "id": "h13", "projectId": "other", "from": "t-b531621d-f6d3-48d4-8ce2-183ff63edb8b", "to": "t-d91b5e38-f644-4645-ba88-bbc1c6b9c7c4",
+      "title": "Another project's hand-off", "titleBy": "agent", "state": "open",
+      "createdAt": 1765000210000, "updatedAt": 1765000210000, "closedAt": null,
+      "refs": [], "thread": [], "earlierMessages": 0, "messages": []
+    },
+    {
+      "id": "h14", "projectId": "p1", "from": "t-missing", "to": "p1",
+      "title": "Unresolved sender", "titleBy": "agent", "state": "blocked",
+      "createdAt": 1765000220000, "updatedAt": 1765000220000, "closedAt": null,
+      "refs": [], "thread": [], "earlierMessages": 0, "messages": []
+    },
+    {
+      "id": "h15", "projectId": "p1", "from": "p1", "to": "t-6791e822-9150-4016-9cd5-82d8ca328523",
+      "title": "Removed recipient", "titleBy": "agent", "state": "open",
+      "createdAt": 1765000230000, "updatedAt": 1765000230000, "closedAt": null,
+      "refs": [], "thread": [], "earlierMessages": 0, "messages": []
+    },
+    {
+      "id": "h16", "projectId": "p1", "from": "p1", "to": "t-b531621d-f6d3-48d4-8ce2-183ff63edb8b",
+      "title": "Do not show this as the lead's words", "titleBy": "person", "state": "open",
+      "createdAt": 1765000240000, "updatedAt": 1765000240000, "closedAt": null,
+      "refs": [], "thread": [], "earlierMessages": 0, "messages": []
     }
   ],
   "omitted": 3
