@@ -35,19 +35,26 @@ func checkLocalModelGone() {
         fail("local model gone: agents on a model they start on (an ordinary fallback, one the Mac lists, switched off or not) are said to stop")
     }
     let mac = "qwen3-8b was run on this Mac by an earlier pi². pi² runs no models itself now, and puts no other model in its place"
-    let phone = "qwen3-8b was run on your Mac by an earlier pi². pi² runs no models itself now, and puts no other model in its place"
     let connect = " A model your Mac does not offer yet is connected on the Mac, in Settings › Providers."
-    let expected: [(LocalModelGone.Place, String)] = [
-        (.agentDefault, ", so agents with no model of their own stop before anything is sent until you choose another model above."),
-        (.chatDefault, ", so a chat that starts on it stops before anything is sent until you choose another model above or in the chat."),
-        (.agent, ", so this agent stops before anything is sent until you choose another model above."),
-        (.conversation, ": choose another model here, then press Continue."),
-        (.orchestrator, ", so the orchestrator stops before anything is sent until you choose another model in this menu."),
-        (.sideChat, ", so the side chat answers nothing until you choose another model below, then ask again."),
+    // The phone may be paired to a Mac whose pi² is older than the hold and uses another model, which it cannot tell: it
+    // promises the hold only of a Mac up to date, and says to update it and choose an offered model before sending.
+    let phone = { (stops: String, there: String) in
+        "qwen3-8b was run on your Mac by an earlier pi², and pi² runs no models itself now. With pi² up to date on your Mac, \(stops), and no other model is used in its place; an older pi² there may use another model. Update pi² on your Mac before relying on this, and choose a model your Mac offers before you send anything: choose it \(there)." + connect
+    }
+    let expected: [(LocalModelGone.Place, String, String)] = [
+        (.agentDefault, ", so agents with no model of their own stop before anything is sent until you choose another model above.",
+         phone("agents with no model of their own stop before anything is sent", "above")),
+        (.chatDefault, ", so a chat that starts on it stops before anything is sent until you choose another model above or in the chat.",
+         phone("a chat that starts on it stops before anything is sent", "above or in the chat")),
+        (.agent, ", so this agent stops before anything is sent until you choose another model above.", phone("this agent stops before anything is sent", "above")),
+        (.conversation, ": choose another model here, then press Continue.", phone("this conversation stops before anything is sent", "here, then press Continue")),
+        (.orchestrator, ", so the orchestrator stops before anything is sent until you choose another model in this menu.",
+         phone("the orchestrator stops before anything is sent", "in this menu")),
+        (.sideChat, ", so the side chat answers nothing until you choose another model below, then ask again.", phone("the side chat answers nothing", "below, then ask again")),
     ]
-    for (place, then) in expected {
+    for (place, then, onPhone) in expected {
         guard LocalModelGone.words(gone, place) == mac + then else { fail("local model gone: the Mac's words for \(place) are \(LocalModelGone.words(gone, place))") }
-        guard LocalModelGone.words(gone, place, onPhone: true) == phone + then + connect else {
+        guard LocalModelGone.words(gone, place, onPhone: true) == onPhone else {
             fail("local model gone: the phone's words for \(place) are \(LocalModelGone.words(gone, place, onPhone: true))")
         }
     }
@@ -58,8 +65,14 @@ func checkLocalModelGone() {
         guard !words.contains("set up"), !words.contains("until it is back"), !words.contains("is back") else { fail("local model gone: \(words) offers a retired way back") }
     }
     // Only a conversation has a Continue to press: the orchestrator's menu, in a project's bar, has none.
-    for (place, _) in expected where place != .conversation {
-        guard !LocalModelGone.words(gone, place).contains("Continue") else { fail("local model gone: the words for \(place) name a Continue there is not") }
+    for (place, _, _) in expected where place != .conversation {
+        guard !LocalModelGone.words(gone, place).contains("Continue"), !LocalModelGone.words(gone, place, onPhone: true).contains("Continue") else {
+            fail("local model gone: the words for \(place) name a Continue there is not")
+        }
+    }
+    // Nothing the phone says of such a model promises the hold of whatever pi² its Mac runs.
+    for words in expected.map({ LocalModelGone.words(gone, $0.0, onPhone: true) }) + [LocalModelGone.sideChatOrigin(onPhone: true)] {
+        guard words.contains("With pi² up to date"), !words.contains("puts no other model") else { fail("local model gone: the phone's \(words) promises the hold of an older Mac") }
     }
     // The side chat: held only where the engine tried no other model in its place, and then its help says so, not "sign in".
     let source = { (json: String) -> SideChatModelSource in
@@ -85,7 +98,7 @@ func checkLocalModelGone() {
         fail("local model gone: a side chat's next model that ran on this Mac, before the engine's first check, is not told apart")
     }
     guard LocalModelGone.sideChatOrigin() == "The one picked was run on this Mac by an earlier pi², and no other is used in its place.",
-          LocalModelGone.sideChatOrigin(onPhone: true) == "The one picked was run on your Mac by an earlier pi², and no other is used in its place.",
+          LocalModelGone.sideChatOrigin(onPhone: true) == "The one picked was run on your Mac by an earlier pi². With pi² up to date there, no other is used in its place.",
           LocalModelGone.phoneMenuNote == "An earlier pi² ran it on your Mac. Choose another model." else {
         fail("local model gone: the side chat's origin or the phone's menu note is \(LocalModelGone.sideChatOrigin()) / \(LocalModelGone.phoneMenuNote)")
     }

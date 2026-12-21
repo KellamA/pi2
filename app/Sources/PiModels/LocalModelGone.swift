@@ -5,7 +5,9 @@ import Foundation
 /// holds such a choice where it was made rather than putting another model in its place, and what runs on it stops
 /// before anything is sent (`localChoice` in engine/src/defaultmodel.ts). These are the words both apps show beside such a
 /// choice, so that the person knows to choose another model. The choice, and the label it has always had, are left as
-/// they are: only the person changes it.
+/// they are: only the person changes it. A phone may be paired to a Mac whose pi² is older than the hold and puts another
+/// model in its place, and cannot tell from what it is sent, so the phone's words promise the hold only of a Mac whose pi²
+/// is up to date, and say to update it and to choose an offered model before sending.
 public enum LocalModelGone {
     /// The provider of the models an earlier pi² ran on this Mac.
     public static let provider = "local"
@@ -54,10 +56,12 @@ public enum LocalModelGone {
     }
 
     /// What is said beside the choice: that an earlier pi² ran the model and pi² runs none now, that nothing takes its
-    /// place, and where to choose another. On a phone, which lists only the models the Mac offers, it also says where a
-    /// model not listed is connected.
+    /// place, and where to choose another. On a phone, which lists only the models the Mac offers, it says that only of a
+    /// Mac whose pi² is up to date (an older one may use another model), to update it and choose another model before
+    /// sending, and where a model not listed is connected.
     public static func words(_ ref: ModelRef, _ place: Place, onPhone: Bool = false) -> String {
-        let held = "\(ref.modelId) was run on \(onPhone ? "your" : "this") Mac by an earlier pi². pi² runs no models itself now, and puts no other model in its place"
+        if onPhone { return phoneWords(ref, place) }
+        let held = "\(ref.modelId) was run on this Mac by an earlier pi². pi² runs no models itself now, and puts no other model in its place"
         let then = switch place {
         case .agentDefault: ", so agents with no model of their own stop before anything is sent until you choose another model above."
         case .chatDefault: ", so a chat that starts on it stops before anything is sent until you choose another model above or in the chat."
@@ -66,13 +70,30 @@ public enum LocalModelGone {
         case .orchestrator: ", so the orchestrator stops before anything is sent until you choose another model in this menu."
         case .sideChat: ", so the side chat answers nothing until you choose another model below, then ask again."
         }
-        return held + then + (onPhone ? " " + connectOnTheMac : "")
+        return held + then
+    }
+
+    /// The phone's `words`: the hold said as what a Mac with pi² up to date does, since an older pi² there may use another
+    /// model in its place, which the phone cannot tell; then what to do whichever it is.
+    private static func phoneWords(_ ref: ModelRef, _ place: Place) -> String {
+        let (stops, there) = switch place {
+        case .agentDefault: ("agents with no model of their own stop before anything is sent", "above")
+        case .chatDefault: ("a chat that starts on it stops before anything is sent", "above or in the chat")
+        case .agent: ("this agent stops before anything is sent", "above")
+        case .conversation: ("this conversation stops before anything is sent", "here, then press Continue")
+        case .orchestrator: ("the orchestrator stops before anything is sent", "in this menu")
+        case .sideChat: ("the side chat answers nothing", "below, then ask again")
+        }
+        return "\(ref.modelId) was run on your Mac by an earlier pi², and pi² runs no models itself now. With pi² up to date on your Mac, \(stops), and no other model is used in its place; an older pi² there may use another model. Update pi² on your Mac before relying on this, and choose a model your Mac offers before you send anything: choose it \(there). " + connectOnTheMac
     }
 
     /// Where the side chat's model comes from, in its menu's help, when the engine held such a model: in place of "None
-    /// it could use is offered now.", which another model offered would make untrue.
+    /// it could use is offered now.", which another model offered would make untrue. On a phone, held only by a Mac
+    /// whose pi² is up to date (`phoneWords`).
     public static func sideChatOrigin(onPhone: Bool = false) -> String {
-        "The one picked was run on \(onPhone ? "your" : "this") Mac by an earlier pi², and no other is used in its place."
+        onPhone
+            ? "The one picked was run on your Mac by an earlier pi². With pi² up to date there, no other is used in its place."
+            : "The one picked was run on this Mac by an earlier pi², and no other is used in its place."
     }
 
     /// Where the side chat's model comes from, in its menu's help, when the engine ended its next question on no model

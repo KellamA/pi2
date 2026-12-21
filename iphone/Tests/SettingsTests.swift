@@ -273,7 +273,8 @@ struct SettingsTests {
         let event = try decode(JSONValue.self, #"{"event":"agentDefault","model":{"provider":"local","modelId":"qwen3-8b"},"thinkingLevel":null,"using":{"provider":"local","modelId":"qwen3-8b"},"fellBack":false}"#)
         let state = try #require(SettingsAgentDefault(event))
         let source = SettingsSource(connected: true, projects: [], agents: [], agentDefault: state, allModels: models)
-        let words = "qwen3-8b was run on your Mac by an earlier pi². pi² runs no models itself now, and puts no other model in its place, so agents with no model of their own stop before anything is sent until you choose another model above. A model your Mac does not offer yet is connected on the Mac, in Settings › Providers."
+        // The hold is promised only of a Mac whose pi² is up to date: an older one may use another model.
+        let words = "qwen3-8b was run on your Mac by an earlier pi², and pi² runs no models itself now. With pi² up to date on your Mac, agents with no model of their own stop before anything is sent, and no other model is used in its place; an older pi² there may use another model. Update pi² on your Mac before relying on this, and choose a model your Mac offers before you send anything: choose it above. A model your Mac does not offer yet is connected on the Mac, in Settings › Providers."
         #expect(SettingsAgentDefault.fellBackWords(state, source) == nil)
         #expect(SettingsAgentDefault.heldWords(state, source) == words)
         #expect(SettingsAgentDefault.notOfferedRow(state, source)?.label == "qwen3-8b (not connected)", "its row and label are kept")

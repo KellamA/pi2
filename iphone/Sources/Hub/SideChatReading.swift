@@ -46,7 +46,8 @@ struct SideChatReading {
         modelHelp = ["The model for this project’s side chats, from the next question.", origin].filter { !$0.isEmpty }.joined(separator: " ")
         if let held = LocalModelGone.heldBySideChat(choice, in: models) {
             // Held, no later choice tried in its place (#1736), whether the Mac has said so or still names it as next
-            // before its first check of what is offered: no sign-in brings it back.
+            // before its first check of what is offered: no sign-in brings it back. An older pi² on the Mac may pass it
+            // by for another model, which the phone cannot tell, so the words promise the hold only of one up to date.
             goneLine = LocalModelGone.words(held, .sideChat, onPhone: true)
         } else if let gone = choice?.gone {
             let chosen = name(gone)

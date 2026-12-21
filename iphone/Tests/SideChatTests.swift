@@ -67,8 +67,9 @@ struct SideChatTests {
         let held = SideChatReading(id: id, state: heldState, archived: [], models: models)
         #expect(held.modelLabel == "No model available" && held.selectedModel == nil)
         // Its menu's help says it was held, not that none is offered, and nothing of signing in or setting it up again.
-        #expect(held.modelHelp == "The model for this project’s side chats, from the next question. The one picked was run on your Mac by an earlier pi², and no other is used in its place.")
-        #expect(SideChatModelMenus.origin(held.modelHelp) == "The one picked was run on your Mac by an earlier pi², and no other is used in its place.")
+        // Held only by a Mac whose pi² is up to date: an older one may use another model, which the phone cannot tell.
+        #expect(held.modelHelp == "The model for this project’s side chats, from the next question. The one picked was run on your Mac by an earlier pi². With pi² up to date there, no other is used in its place.")
+        #expect(SideChatModelMenus.origin(held.modelHelp) == "The one picked was run on your Mac by an earlier pi². With pi² up to date there, no other is used in its place.")
         #expect(none.modelHelp == "The model for this project’s side chats, from the next question. The model it would take is not offered now, and no other is used in its place.")
         // Before the Mac's models are sent, a model of this Mac's is not established as held: the same neutral words.
         let early = SideChatReading(id: id, state: heldState, archived: [], models: [])
@@ -79,7 +80,7 @@ struct SideChatTests {
         for words in [held.modelHelp, held.goneLine ?? ""] {
             #expect(!words.contains("sign in") && !words.contains("set up"), "\(words)")
         }
-        #expect(held.goneLine == "qwen3-8b was run on your Mac by an earlier pi². pi² runs no models itself now, and puts no other model in its place, so the side chat answers nothing until you choose another model below, then ask again. A model your Mac does not offer yet is connected on the Mac, in Settings › Providers.")
+        #expect(held.goneLine == "qwen3-8b was run on your Mac by an earlier pi², and pi² runs no models itself now. With pi² up to date on your Mac, the side chat answers nothing, and no other model is used in its place; an older pi² there may use another model. Update pi² on your Mac before relying on this, and choose a model your Mac offers before you send anything: choose it below, then ask again. A model your Mac does not offer yet is connected on the Mac, in Settings › Providers.")
         // An older Mac that passed it by says what it answers on instead, as before.
         let passedState = try decoded(ConversationState.self, state(["sideChatModel": ["from": "last", "gone": local, "next": next] as [String: Any]]))
         #expect(SideChatReading(id: id, state: passedState, archived: [], models: models).goneLine?.contains("Next model instead") == true)
