@@ -14,7 +14,7 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, generateKeyPairSync, type KeyObject, randomBytes, randomUUID, sign } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer, type Socket } from "node:net";
 import { homedir, tmpdir, totalmem } from "node:os";
@@ -8574,6 +8574,86 @@ try {
 		await lend("Elsewhere lender", null);
 		await setFolders([originalFolder]);
 		step("from a phone, the whole way: a conversation pi² made a worktree for lends no folder, through another name for the worktrees' folder and a link out too, nor does a fork of it, while another source's folder and a plain fork's are offered and taken; a folder sent while an unmanaged conversation lent it is refused to projects.create and an agent's read folders once that conversation has a worktree record");
+	})();
+
+	// #1254, a stale offer: a folder the phone was sent, lent by an agent by an ordinary way, whose way comes to pass
+	// through pi²'s data folder after the offer, though it ends at the same real path and the agent's folder reads as it
+	// did. First by a link into the data folder, then, where macOS gives one, by another absolute name of it that realpath
+	// keeps as given (`/System/Volumes/Data/…`; not `/.nofollow/…`, under which the link out is not followed), which only
+	// its identity on the disk tells (#1733). The
+	// phone still holds the offer: projects.create is refused by its handler, against the kept answer judged again
+	// (`stillThere`), and an agent's read folders by the commit's own check (`offeredIn`). By its ordinary way the same
+	// folder is offered and taken. All in this test's own temporary folders, the data folder's included, removed after.
+	await (async () => {
+		const root = realpathSync(mkdtempSync(join(work, "stale-offer-")));
+		const [target, plain, door] = ["target", "plain", "door"].map((name) => join(root, name));
+		for (const folder of [target, plain]) mkdirSync(folder);
+		symlinkSync(target, join(plain, "out"));
+		symlinkSync(plain, door);
+		// In the data folder, a link out to the same folder: a way through it ends where the ordinary one does.
+		const inData = mkdtempSync(join(home, "stale-offer-fixture-"));
+		symlinkSync(target, join(inData, "out"));
+		const sameFolder = (alias: string, path: string) => {
+			try {
+				const [a, b] = [statSync(alias, { bigint: true }), statSync(path, { bigint: true })];
+				return a.dev === b.dev && a.ino === b.ino && realpathSync.native(alias) !== realpathSync.native(path);
+			} catch {
+				return false;
+			}
+		};
+		const byIdentity = [`/System/Volumes/Data${inData}`].filter((alias) => sameFolder(alias, inData));
+		if (byIdentity.length === 0) console.log("    no other absolute name for the data folder on this machine: the stale offer by identity is not tried");
+		const lenderName = "Stale offer lender";
+		// Each save of the lender, its folder's text unchanged, is a new use of it, so the next offer is worked out anew and
+		// not the kept answer that judged the folder's way while it passed through the data folder.
+		let saves = 0;
+		const lend = async (cwd: string | null) => {
+			const description = `Stale offer save ${++saves}`;
+			const id = agentNamed(lenderName)?.id;
+			await app.call("agents.save", { agent: { ...(id === undefined ? {} : { id }), name: lenderName, cwd, description } });
+			await app.until(`${lenderName} saved`, () => agentNamed(lenderName)?.description === description && agentNamed(lenderName)?.cwd === cwd);
+		};
+		await lend(join(door, "out"));
+		const sentNow = async () => new Set((await ask("projects.folders")).result.folders.map((folder: any) => folder.path as string));
+		const createFrom = async (folder: string) => (await ask("projects.create", { folder, name: `Stale offer ${folder.split("/").at(-1)}` })).error ?? "made";
+		const pointDoor = (to: string) => {
+			rmSync(door);
+			symlinkSync(to, door);
+		};
+		const first = await sentNow();
+		const offeredFirst = [first.has(target), first.has(join(door, "out"))];
+		const ordinaryTaken = await phoneSave([originalFolder, target], "A folder by an ordinary way");
+		await setFolders([originalFolder]);
+		const stale: Record<string, unknown> = {};
+		const ways: [string, string][] = [["a link into the data folder", inData], ...byIdentity.map((alias): [string, string] => [`the data folder as ${alias.slice(0, alias.length - inData.length)}`, alias])];
+		for (const [what, to] of ways) {
+			pointDoor(plain);
+			await lend(join(door, "out"));
+			const offered = (await sentNow()).has(target);
+			pointDoor(to);
+			const sameEnd = realpathSync(join(door, "out")) === target;
+			const refused = [await createFrom(target), (await phoneSave([originalFolder, target], `Must not be written: ${what}`))[0]];
+			const offeredAfter = (await sentNow()).has(target);
+			stale[what] = { offered, sameEnd, refused, offeredAfter };
+		}
+		pointDoor(plain);
+		await lend(join(door, "out"));
+		const offeredAgain = (await sentNow()).has(target);
+		const madeProjects = (app.events.projects?.projects ?? []).filter((project: any) => typeof project.name === "string" && project.name.startsWith("Stale offer")).map((project: any) => project.name);
+		const expectedStale = { offered: true, sameEnd: true, refused: [NOT_OFFERED, READ_FOLDER_NOT_OFFERED], offeredAfter: false };
+		assert.deepEqual({ offeredFirst, ordinaryTaken, stale, offeredAgain, madeProjects, folders: forge().readFolders }, {
+			offeredFirst: [true, false],
+			ordinaryTaken: ["saved", [originalFolder, target], "A folder by an ordinary way"],
+			stale: Object.fromEntries(Object.keys(stale).map((what) => [what, expectedStale])),
+			offeredAgain: true,
+			madeProjects: [],
+			folders: [originalFolder],
+		});
+		assert.equal(Object.keys(stale).length, 1 + byIdentity.length);
+		// Put away what this made: the lender's folder, and the data folder's fixture (its link only, not what it leads to).
+		await lend(null);
+		rmSync(inData, { recursive: true });
+		step(`from a phone, a stale offer: a folder sent by an ordinary way, offered and taken so, is refused to projects.create and an agent's read folders once its way passes through the data folder, by a link${byIdentity.length === 0 ? "" : " and by another absolute name only its identity tells"}, though it ends where it did`);
 	})();
 
 	const folderTarget = madeWithoutFolder.result.id;
