@@ -52,6 +52,7 @@ import { existsSync } from "node:fs";
 import type { Socket } from "node:net";
 import { join } from "node:path";
 import { allowsHiddenApproval, DEVICE_BANNER_PARAMS, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, offeredToDevice, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
+import { inboxEvent } from "./appevents.ts";
 import { isPicture } from "./attachments.ts";
 import { deviceSideChatAllowed, deviceSideChatRefusal, isLegacySideChatId, isOpenSideChatId, reserveSideChat } from "./sidechat.ts";
 import { availableModels, deviceDefaultRefusal, MODEL_NOT_OFFERED } from "./settingsrequests.ts";
@@ -592,6 +593,13 @@ function heard(current: Helper, line: string): void {
 	else void helperRequest(current, message);
 }
 
+/**
+ * What a request of pi² Remote's owes the session it named once its answer is written, by the request's own parameters:
+ * a resume's `needs` and `inbox` lines (`readingsAgain`, #1408). Run right after the answer, in the same turn, so that
+ * no line can come between: pi² Remote moves the session to its new channel as it reads the answer (`Remote.attached`).
+ */
+const afterAnswer = new WeakMap<object, () => void>();
+
 async function helperRequest(current: Helper, request: { id?: unknown; method?: unknown; params?: unknown }): Promise<void> {
 	const respond = (body: Record<string, unknown>) => write(current, `${JSON.stringify({ id: request.id ?? null, ...body })}\n`);
 	const method = request.method;
@@ -609,8 +617,14 @@ async function helperRequest(current: Helper, request: { id?: unknown; method?: 
 		const handler = helperRequests[method]!;
 		respond({ result: await handler(current, params as Params) });
 	} catch (error) {
+		// Refused, or not answered as it was made: nothing is owed after it.
+		afterAnswer.delete(params);
 		respond(refusal(error));
+		return;
 	}
+	const after = afterAnswer.get(params);
+	afterAnswer.delete(params);
+	after?.();
 }
 
 const addressList = (value: unknown): value is string[] =>
@@ -702,7 +716,8 @@ export const helperRequests: Record<string, (current: Helper, params: Params) =>
 			session = resuming;
 			session.path = attached.path;
 			bound(session);
-			teamsAgain(session, current);
+			const still = teamsAgain(session, current);
+			afterAnswer.set(params, () => readingsAgain(session, still));
 		} else {
 			session = openSession(attached.device, attached.path);
 			// The greeting goes once pi² Remote has the session's id, which this answer gives it: after the answer.
@@ -906,9 +921,10 @@ function openSession(device: Device, path: Session["path"]): Session {
  * would be newer than the read. With the device views published, the session is sent their `wakes` event too, as
  * `wakesForDevice` makes it of them: the phone forgets its lead wake counts at every connection as it forgets teams
  * (`EngineSession.connect`), and a `wakes` line is sent only when it changes. Without the views a device has no lead
- * wake counts to be sent (`wakesForDevice`), so nothing of wakes is owed.
+ * wake counts to be sent (`wakesForDevice`), so nothing of wakes is owed. Answers that check, whether the session is
+ * still this resume's, for what the resume owes it after the answer (`readingsAgain`).
  */
-function teamsAgain(session: Session, current: Helper): void {
+function teamsAgain(session: Session, current: Helper): () => boolean {
 	const resume = session.resumes = (session.resumes ?? 0) + 1;
 	const still = () => !session.closed && sessions.get(session.id) === session && session.resumes === resume &&
 		!stopping && helper === current && !current.stopping && deviceHolds(session.device) === null;
@@ -928,6 +944,28 @@ function teamsAgain(session: Session, current: Helper): void {
 			if (fields !== undefined && still() && session.teamsLine === undefined) send(session.client, { ...fields, event: "teams" });
 		}, (error: unknown) => log("remote: a resumed session's teams could not be read:", error instanceof Error ? error.message : error));
 	});
+	return still;
+}
+
+/**
+ * A resumed session's `needs` and `inbox` lines (#1408), as the next lines after the attach's answer. The phone takes the
+ * cards under Needs you and the Inbox's items as this connection's only from a line of the connection it is on
+ * (`EngineSession.needsThisConnection`, `inboxThisConnection`; iphone-app.md 38.1), and a resume has no greeting: without
+ * these, a session resumed after its phone acknowledged the last of them had none until either changed. Each is made now,
+ * as a new session's greeting makes it (`needItems`, `inboxEvent`), and passes the session's own wire as every line for a
+ * device does (`forDevice`: a card on a list the device may no longer see left out, today's masks): never a copy of a
+ * line sent before. Written to this session alone (`send`, not `broadcast`), so nothing that watches what every app is
+ * sent, pushes among them, hears of it. Only while the session is still this resume's, as `teamsAgain` checks it; after
+ * the answer and in its turn, so no line of either can come between the answer and these, and any later one is newer.
+ */
+function readingsAgain(session: Session, still: () => boolean): void {
+	if (!still()) return;
+	try {
+		send(session.client, { event: "needs", items: needItems() });
+		send(session.client, inboxEvent());
+	} catch (error) {
+		log("remote: a resumed session's needs and Inbox could not be sent:", error instanceof Error ? error.message : error);
+	}
 }
 
 /** Ends a session at once: its connection goes as an app's does when it quits, and pi² Remote is told. */
