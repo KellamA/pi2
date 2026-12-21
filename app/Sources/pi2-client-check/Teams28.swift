@@ -8,8 +8,10 @@ func checkTeams28() async {
     // Start from the same recorded tree as the wire checks, then play the Mac scaffold's own activity and needs.
     guard let base = try? Data(contentsOf: folder.appendingPathComponent("teams.json")),
           var event = (try? JSONSerialization.jsonObject(with: base)) as? [String: Any],
-          let scaffold = try? String(contentsOf: folder.appendingPathComponent("teams-28/scaffold.jsonl"), encoding: .utf8)
-    else { fail("Teams 28: cannot read scaffold fixtures") }
+          let scaffold = try? String(contentsOf: folder.appendingPathComponent("teams-28/scaffold.jsonl"), encoding: .utf8),
+          let handoffsData = try? Data(contentsOf: folder.appendingPathComponent("teams-28/handoffs.json")),
+          let handoffs = (try? JSONSerialization.jsonObject(with: handoffsData)) as? [String: Any]
+    else { fail("Teams 28: cannot read fixtures") }
     let session = EngineSession<NoDraft>()
     let transport = Loopback()
     session.connect(transport)
@@ -57,6 +59,47 @@ func checkTeams28() async {
            "the watcher still shows one working and two need you in the updated tree")
     expect(tree.map(\.agentCount) == [1, 2, 1], "direct agents by membership, including the lead")
 
+    // The board reads the bounded hand-off part, not thread ids, refs alone, or the work and GitHub events.
+    expect(updated.handoffs == nil, "the older fixture has no hand-off reading")
+    let sentBeforeHandOffs = transport.sent.count
+    func readHandOffs(_ part: [String: Any]?) -> TeamsRow {
+        project["handoffs"] = part
+        projects["p1"] = project
+        event["projects"] = projects
+        play(event)
+        guard let row = session.teams?.visibleProject("p1") else { fail("Teams 28: hand-off update dropped the tree") }
+        return row
+    }
+    guard let bounded = readHandOffs(handoffs).handoffs, bounded.rows.count == 4 else { fail("Teams 28: missing bounded hand-offs") }
+    let unreported = bounded.rows[0], blocked = bounded.rows[1], partial = bounded.rows[2], closed = bounded.rows[3]
+    expect(bounded.rows.map(\.id) == ["h10", "h11", "h12", "h9"] && bounded.omitted == 3,
+           "the wire keeps oldest live rows first and recent closures; the omission count is for the whole part")
+    expect(unreported.state == "open" && blocked.state == "blocked" && closed.state == "done"
+           && unreported.createdAt < blocked.createdAt && blocked.createdAt < partial.createdAt
+           && unreported.updatedAt > partial.updatedAt, "opening order is separate from update time and report outcome")
+    expect(unreported.from == "p1" && blocked.from == tree[0].id && blocked.to == tree[1].id
+           && blocked.title == "Review the screen" && blocked.titleBy == .agent, "hand-off endpoints resolve to the board names and the title is the sender's")
+    expect(blocked.messages.map(\.kind) == ["report", "report", "ask"]
+           && blocked.messages[1].outcome == "blocked" && blocked.messages[1].at == 1765000300000,
+           "the last report retains its own outcome and time despite a later ask")
+    expect(bounded.rows.map(\.earlierMessages) == [0, 1, 2, 0]
+           && unreported.thread.count - unreported.messages.count != unreported.earlierMessages
+           && partial.thread.count - partial.messages.count != partial.earlierMessages,
+           "the supplied earlier count distinguishes a complete view from an incomplete one, regardless of thread ids")
+    expect(!unreported.refs.isEmpty && unreported.evidence == nil, "bare references do not supply evidence")
+    guard let evidence = blocked.evidence, evidence.count == 4 else { fail("Teams 28: missing listing evidence") }
+    expect(evidence.map(\.state) == ["done", "open", "in_progress", "unknown"]
+           && evidence.map(\.at) == [1765000250000, nil, 1764800000000, nil],
+           "listing state can disagree with the lead; fresh, undated, stale and unknown evidence stay distinct")
+    expect(evidence[0].ref.list == "gh:example/screens" && evidence[0].ref.number == 7
+           && evidence[0].pulls.map(\.number) == [11, 12, 13, 14]
+           && evidence[0].pulls.map(\.merged) == [true, false, nil, nil]
+           && evidence[0].pulls.map(\.checks) == ["passed", "failed", "pending", "unknown"], "PR evidence is structured and independent")
+    let moreOnly = readHandOffs(["rows": [], "omitted": 3]).handoffs
+    expect(moreOnly?.rows.isEmpty == true && moreOnly?.omitted == 3, "an omission-only reading still supplies the engine count")
+    expect(readHandOffs(nil).handoffs == nil && transport.sent.count == sentBeforeHandOffs,
+           "the hand-off part can go away; reading it sends no request")
+
     // Without visible teams the lead rows and their selection exclusions both go away, leaving the ordinary rows.
     let ordinary = [30, 21, 40]
     func sidebarConversations(_ project: String) -> [Int] {
@@ -99,5 +142,5 @@ func checkTeams28() async {
     await change(true)
     await change(false, refusal: "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.")
     await change(false)
-    print("pi2-client-check: Teams 28 scaffold — tree, names, marks, counts, visibility, and preview request and refusal")
+    print("pi2-client-check: Teams 28 — tree, names, marks, counts, bounded hand-offs, visibility, and preview request and refusal")
 }
