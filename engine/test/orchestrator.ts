@@ -2651,17 +2651,17 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 			registry: createRegistry(), models: createModels(), settings: { placeInput: async (...args) => place?.(...args) },
 		}, context);
 		const commit = <T>(fn: (tx: Tx) => Promise<T>) => h.commit(fn, context);
+		const workerAgent = "test-inbox-placement-worker";
 		const { current, other, earlier, root, worker } = await commit(async (tx) => {
 			const ids = await projectIn(tx);
 			(await tx.doc(Teams)).preview = { on: true, at: 0 };
 			await teamIn(tx, ids);
 			await putTeam(tx, { ...otherTeamFixture(ids), above: team });
-			const agent = "test-inbox-placement-worker";
 			const { agents } = await tx.doc(Agents), { conversations } = await tx.doc(Library);
-			agents[agent] = { ...agents[lead]!, id: agent };
-			await putMember(tx, projectId, agent, team);
+			agents[workerAgent] = { ...agents[lead]!, id: workerAgent };
+			await putMember(tx, projectId, workerAgent, team);
 			const worker = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
-			conversations[worker] = { ...conversations[ids.current]!, agentId: agent, parent: ids.current };
+			conversations[worker] = { ...conversations[ids.current]!, agentId: workerAgent, parent: ids.current };
 			await pinTeamIn(tx, projectId, worker, { teamId: team });
 			return { ...ids, worker };
 		});
@@ -2773,7 +2773,7 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 
 		// Put the durable needs in after enqueue, so the combined part must read them at the actual placement.
 		const queuedCombined = await enqueue("queued combined needs");
-		const { ownStored, late, first, rest } = await commit(async (tx) => {
+		const { ownStored, childStored, late, first, rest } = await commit(async (tx) => {
 			const doc = await needsIn(tx);
 			const stored = (conversationId: number, createdAt: number): TeamNeedRow => {
 				const id = `n${doc.next++}`;
@@ -2792,7 +2792,7 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 				}
 				return { id, kind };
 			};
-			const ownStored = stored(current, 2), late = stored(worker, 90);
+			const ownStored = stored(current, 2), childStored = stored(other, 45), late = stored(worker, 90);
 			stored(root, 0);
 			const origin: CardOrigin = { projectId, team: otherTeam, by: { person: true } };
 			const first = card("teamSettings", 1, origin);
@@ -2800,9 +2800,9 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 			card("teamSettings", 0, { ...origin, team });
 			card("teamSettings", 0, { ...origin, by: { agentId: lead, conversationId: earlier } });
 			card("teamSettings", 0); // A card with a plausible display frame but no origin proves nothing.
-			return { ownStored, late, first, rest };
+			return { ownStored, childStored, late, first, rest };
 		});
-		const want = [childLive, first, memberLive, ownStored, ownLive, ...rest, late];
+		const want = [childLive, first, memberLive, ownStored, ownLive, ...rest, childStored, late];
 		const part = (rows: readonly TeamNeedRow[]) => {
 			const shown = rows.slice(0, 30).map(({ id, kind, conversation }) =>
 				conversation === undefined ? `${id} (${kind})` : `${id} (${kind}), conversation ${conversation}`);
@@ -2863,6 +2863,23 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 
 			assert.equal(await status(root), undefined, "the top has its own reader");
 			assert.equal(await status(earlier), undefined, "an earlier lead is not a receiver");
+			const tree = (await tx.doc(Teams)).projects[projectId]!;
+			const ancestor = tree.teams[team]!, childTeam = tree.teams[otherTeam]!;
+			assert.deepEqual(await status(other), part([childLive, childStored]), "the child has standing before the ancestor pauses");
+			ancestor.paused = { at: 3, by: "person" };
+			assert.equal(await status(other), undefined, "a paused ancestor omits the child's whole part");
+			delete ancestor.paused;
+
+			tree.members[workerAgent] = otherTeam;
+			assert.deepEqual(await status(), part(want.filter(({ conversation }) => conversation !== worker)),
+				"the old pin cannot keep a moved worker's stored or live needs in scope");
+			tree.members[workerAgent] = team;
+
+			childTeam.removedAt = 3;
+			assert.deepEqual(await status(), part([memberLive, ownStored, ownLive, late]),
+				"the removed child contributes no stored needs, live waits, private cards or remainder");
+			delete childTeam.removedAt;
+
 			const stagedWait = await task(tx, worker);
 			ask(item(stagedWait, worker));
 			try { assert.equal(await status(), undefined, "a staged task is unknown, so the whole part is"); }
