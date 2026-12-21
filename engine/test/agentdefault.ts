@@ -13,7 +13,14 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
+import { type ConversationId, createRegistry, Harness, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+// What a submission commits, without the scheduler `Conversation.submit()` also resumes: no task runs in this process.
+import { admitSubmission } from "../node_modules/@earendil-works/pi-durable/dist/harness/submissions.js";
+import type { Transaction } from "../node_modules/@earendil-works/pi-durable/dist/session/transaction.js";
 import { awakeStandIn, EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-agentdefault-"));
@@ -351,6 +358,16 @@ try {
 	assert.equal(readFileSync(localModels, "utf8"), localModelsBefore, "nor what an older version kept of the models it ran here");
 	step("after an upgrade with a model that ran on this Mac gone, and switched off, the default for agents and a new chat stay on it; a message ends with no request and asks for another model; settings are not rewritten");
 
+	// A schedule of an agent with no model of its own runs on that default: held, not on the model picked last.
+	const { id: plainRound } = await client.call("schedules.save", { schedule: { title: "Helper's round", agentId: byHand, prompt: "a scheduled round on the default", repeat: { kind: "interval", minutes: 60 } } });
+	await client.call("schedules.runNow", { id: plainRound });
+	const plainRun = await client.until("the model-less schedule's conversation", () => client.events.schedules?.schedules.find((schedule: any) => schedule.id === plainRound)?.lastConversationId ?? undefined) as number;
+	assert.deepEqual((await client.runsOn(plainRun)).model, pack, "a model-less agent's scheduled run starts on the held default");
+	assert.equal((await endsWithoutModel(plainRun)).failure.detail, packWords);
+	assert.equal(client.items(plainRun, "assistant").length, 0, "nothing answered it");
+	assert.equal(readFileSync(join(home, "settings.json"), "utf8"), settingsBefore, "nothing the person chose is rewritten");
+	step("after the upgrade, a schedule of an agent with no model of its own starts on the default that ran on this Mac and ends with no request");
+
 	// Sub-chats started then, by `delegate` from the orchestrator's conversation (given a model of its own, so that it is
 	// answered): one of an agent with no model of its own starts on the default, and one of an agent whose own model the
 	// pack is, as an older version stored it, on that. Each ends before any request with nothing answering it, and
@@ -420,10 +437,12 @@ try {
 	// Stopped, and started again with chat mode's settings as an older version left them, the default for agents and the
 	// model last picked in a conversation an ordinary model a chat could fall back to.
 	const settingsFile = join(home, "settings.json");
-	const coldStart = async (chat: { defaultModel: Ref | null; last?: Ref }): Promise<string> => {
+	const coldStart = async (chat: { defaultModel: Ref | null; last?: Ref }, stage?: () => Promise<void>): Promise<string> => {
 		client.close();
 		// Started above, and set again only here.
 		await stop(engine!);
+		// What the stopped engine's store is to hold as it starts again, written while no engine has it open.
+		await stage?.();
 		const stored = JSON.parse(readFileSync(settingsFile, "utf8"));
 		delete stored.lastChatModel;
 		writeFileSync(settingsFile, JSON.stringify({ ...stored, agentDefault: { model: text, thinkingLevel: null }, defaultModel: text, chat: { ...stored.chat, defaultModel: chat.defaultModel },
@@ -463,8 +482,67 @@ try {
 		assert.deepEqual((await client.runsOn(next)).model, demo, `${which}: the next new chat starts on the model chosen in its place`);
 	};
 
+	// ---- A wait an older version left to ask its model on this Mac again, after a cold start (#1736)
+
+	// A run on a model pi² ran here that stopped kept, as it waited to ask it again, the line to add as the wait ended:
+	// that the model was started again. Nothing runs one now (#1738), so that line is never added; the run is held at once.
+	// Staged in the stopped engine's own store, as an upgrade finds it: the conversation on the pack started above, with a
+	// line that older version added, an unrelated line, and a message sent to steer during the wait; and the chat on the
+	// pack, whose wait kept a line of another kind. Nothing here runs a task: the store's scheduler is never resumed in
+	// this process, and its models have no provider.
+	const startedAgain = "The model on this Mac stopped and was started again. Carrying on.";
+	const localRetry = { kind: "pi2.localRetry", data: { text: startedAgain } };
+	const unrelated = { kind: "pi2.networkResumed", data: { text: "The network is back. Carried on after waiting 3 seconds." } };
+	const otherKind = { kind: "pi2.networkResumed", data: { text: "The provider answered again. Carried on after waiting 2 seconds." } };
+	const shown = (id: number): string[] => client.conversations.get(id)?.items.flatMap((item: any) => ["user", "assistant", "marker"].includes(item.kind) ? [`${item.kind}: ${item.text}`] : []) ?? [];
+	await client.runsOn(following.id);
+	await client.runsOn(chat);
+	const followingBefore = shown(following.id), chatBefore = shown(chat);
+	const stageWaits = async () => {
+		const store = await Harness.open(await openNodeSqliteStorage(join(home, "session.sqlite")), { registry: createRegistry(), models: createModels() }, BACKGROUND_CONTEXT);
+		try {
+			const modes = { steeringMode: "one-at-a-time", followUpMode: "one-at-a-time" } as const;
+			const waiting = async (id: number, input: string, notice: typeof localRetry, steer?: string) => {
+				const conversation = id as unknown as ConversationId;
+				await store.commit(async (tx) => {
+					await admitSubmission(tx, conversation, { type: "input", content: input }, Date.now(), modes);
+					const staged = tx as Tx & Pick<Transaction, "stagedTasks" | "setTask">;
+					const run = staged.stagedTasks().find((task) => task.kind === "pi.generation");
+					assert.ok(run !== undefined, "the input started a run");
+					// Its wait over as the engine starts, its first attempt stopped as a local engine's did.
+					const until = Date.now();
+					staged.setTask({ ...run, state: { status: "sleeping", until, checkpoint: { phase: "retry", attempt: 1, until, localRetries: 1, notice } } });
+					(await tx.doc(LiveDoc, conversation)).generation = { attempt: 1, retry: { at: until, error: "connection lost" } };
+				}, BACKGROUND_CONTEXT);
+				if (steer !== undefined) await store.commit((tx) => admitSubmission(tx, conversation, { type: "input", content: steer, whenBusy: "steer" }, Date.now(), modes), BACKGROUND_CONTEXT);
+			};
+			await store.commit(async (tx) => {
+				for (const line of [localRetry, unrelated]) await tx.appendEntry(following.id as unknown as ConversationId, line);
+			}, BACKGROUND_CONTEXT);
+			await waiting(following.id, "carry on after the wait", localRetry, "sent during the wait");
+			await waiting(chat, "a chat that waited", otherKind);
+		} finally {
+			await store.close(BACKGROUND_CONTEXT);
+		}
+	};
+	const resumedSettings = await coldStart({ defaultModel: pack }, stageWaits);
+	assert.deepEqual((await client.runsOn(following.id)).model, pack);
+	assert.deepEqual((await client.runsOn(chat)).model, pack);
+	const resumed = await endsWithoutModel(following.id);
+	assert.equal(resumed.failure.detail, packWords);
+	assert.deepEqual(resumed.agent.model, pack);
+	// What it had is kept, the line the older version added among it; the steer is placed as the wait ends, as before
+	// (#324); and no new line says the model was started again.
+	assert.deepEqual(shown(following.id), [...followingBefore, `marker: ${startedAgain}`, `marker: ${unrelated.data.text}`, "user: carry on after the wait", "user: sent during the wait"]);
+	assert.equal(shown(following.id).filter((line) => line === `marker: ${startedAgain}`).length, 1, "no line says the model was started again");
+	// A line of another kind kept by a wait is added as it ends, as before.
+	assert.equal((await endsWithoutModel(chat)).failure.reason, "no_model");
+	assert.deepEqual(shown(chat), [...chatBefore, "user: a chat that waited", `marker: ${otherKind.data.text}`]);
+	assert.equal(readFileSync(settingsFile, "utf8"), resumedSettings, "nothing the person chose is rewritten");
+	step("after a cold start, a run on a model that ran on this Mac, waiting to ask it again, is held with no line that it was started again; its transcript, other lines and a steer sent meanwhile are kept as before");
+
 	// Chat mode's default model alone: no model last picked in a chat, the default for agents to fall back to.
-	await heldChat("chat mode's default", text, await coldStart({ defaultModel: pack }));
+	await heldChat("chat mode's default", text, resumedSettings);
 	step("after a cold start, a chat mode default that ran on this Mac starts a new chat on it; its message ends with no request and asks for another model, which is then answered");
 
 	// The model last picked in a chat alone, with an ordinary chat default to fall back to.

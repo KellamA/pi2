@@ -348,7 +348,8 @@ const PATCHES: Patch[] = [
 		// conversation as it was before the message. This places queued steers, and writes, as the sleep ends, before
 		// the next attempt's request is made, so that request carries them. Until then the message stays queued, where
 		// the person can take it back, and Stop ends the run as ever. Not after a reset (a handoff), which only a round
-		// places. Issue #324.
+		// places. Issue #324. The line a wait for a model pi² once ran on this Mac kept to add as it ends, that the model
+		// was started again, is not added: nothing runs one now (#1738), and the run is held at once (#1736).
 		why: "a message sent while a run waits for a provider's limit is only read after the next answer",
 		file: "node_modules/@earendil-works/pi-durable/dist/harness/generation.js",
 		find: `            await runtime.commit(async (tx) => {
@@ -366,7 +367,8 @@ const PATCHES: Patch[] = [
                         live.run.inputs.push(...users);
                 }
                 const { notice, localRetries, network } = task.state.checkpoint;
-                if (notice !== undefined)
+                // Not the line that a model run on this Mac was started again: none is run there now (#1738, #1736).
+                if (notice !== undefined && notice.kind !== "pi2.localRetry")
                     await tx.appendEntry(runtime.conversationId, notice);
                 const kept = { ...(compacted === undefined ? {} : { compacted }), ...(localRetries === undefined ? {} : { localRetries }), ...(network === undefined ? {} : { network }) };
                 // A poll the host died during polls its response again, as the next attempt.`,
