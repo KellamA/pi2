@@ -43,15 +43,17 @@ export type McpServerConfig = {
 	enabled: boolean;
 	/**
 	 * The token kept under this id may not be the one given for this address (#1747): a restored backup's server whose id
-	 * and address the data folder did not have alike, or one whose token could not be saved. No token is sent to it, and
-	 * it is connected without one, until it is saved with its token again; nothing else takes the mark off.
+	 * and address the data folder did not have alike, one saved at another URL than it had, or at a URL when it had none,
+	 * or one whose token could not be saved. No token is sent to it, and it is connected without one, until it is saved
+	 * with its token again; nothing else takes the mark off.
 	 */
 	tokenUnconfirmed?: true;
 	/**
 	 * The variables' values kept under this id may not be the ones set for this program (#1747): a restored backup's server
-	 * whose id, program, arguments and variables the data folder did not have alike. Not started while it lists a value,
-	 * until one is set again with `setVariable`, which takes the mark off and leaves that one alone listed as having a
-	 * value: the others are listed as having none, and are never given, though what is kept for them stays kept.
+	 * whose id, program, arguments and variables the data folder did not have alike, or one saved as another program or
+	 * other arguments, or as anything but a program, while it listed a value. Not started while it lists a value, until one
+	 * is set again with `setVariable`, which takes the mark off and leaves that one alone listed as having a value: the
+	 * others are listed as having none, and are never given, though what is kept for them stays kept.
 	 */
 	variablesUnconfirmed?: true;
 	/**
@@ -420,27 +422,38 @@ export class McpServers {
 			}
 			variables = given.map(({ name }) => ({ name, set: true }));
 		}
-		// A token goes only to the address it was saved with (#1747). Unless this save gives one, a mark stays, and one is
-		// put on an id stored twice, whose token may be the other's, and on a new server whose id has a token listed already
-		// (one a server removed or a backup restored left). A new server reached at a URL, or one that was run as a program,
-		// is marked whatever the list says: the Keychain may hold a token under its id that its index (credentials.json,
-		// which a restore can bring back) does not list now.
+		// Where it is to be reached, as it will be stored.
+		const url = input.transport === "http" ? input.url!.trim() : undefined;
+		const command = input.transport === "stdio" ? input.command!.trim() : undefined;
+		const args = input.transport === "stdio" ? (input.args ?? []).filter((a) => a !== "") : undefined;
+		// A token goes only to the address it was saved with (#1747), as a restore guards it (guardRestoredMcp). Unless this
+		// save gives one, a mark stays, back at an earlier address too, and one is put on an id stored twice, whose token may
+		// be the other's, on a server moved to another URL or that was not reached at one, and on a new server whose id has a
+		// token listed already (one a server removed or a backup restored left). A new server reached at a URL, or one that
+		// was run as a program, is marked whatever the list says: the Keychain may hold a token under its id that its index
+		// (credentials.json, which a restore can bring back) does not list now.
 		const twins = this.#configs.filter((c) => c.id === id);
+		const moved = twins.length === 1 && input.transport === "http" && (twins[0]!.transport !== "http" || twins[0]!.url !== url);
 		let unconfirmed = twins.length === 0
 			? input.transport === "http" || this.#tokens.has(id)
-			: twins.length > 1 || twins[0]!.tokenUnconfirmed === true || (input.transport === "http" && twins[0]!.transport !== "http");
-		// Its variables' values are given only once they are set again (#1747): a mark stays through every save, through one
-		// as a server reached at a URL too, and one is put on an id stored twice, whose list may be the other's.
-		const variablesUnconfirmed = given.length === 0 && (twins.length > 1 || twins.some((c) => c.variablesUnconfirmed === true));
+			: twins.length > 1 || twins[0]!.tokenUnconfirmed === true || moved;
+		// Its variables' values are given only to the program they were set for (#1747): a mark stays through every save,
+		// back at that program and through one as a server reached at a URL too, and one is put on an id stored twice, whose
+		// list may be the other's, and on one that lists a value and is saved as another command or other arguments, or as
+		// anything but a program, or that was not one.
+		const sameProgram = twins.length === 1 && twins[0]!.transport === "stdio" && input.transport === "stdio"
+			&& twins[0]!.command === command && JSON.stringify(twins[0]!.args ?? []) === JSON.stringify(args);
+		const listsValue = (variables ?? []).some((variable) => variable.set);
+		const variablesUnconfirmed = given.length === 0
+			&& (twins.length > 1 || twins.some((c) => c.variablesUnconfirmed === true) || (twins.length === 1 && listsValue && !sameProgram));
 		// A server the person makes one at a URL without a token is not offered one; where a mark came from stays with it, so
 		// a restored server saved without its token is still offered it.
 		const withoutToken = input.transport === "http" && (twins.every((c) => c.transport !== "http") || twins.some((c) => c.addedWithoutToken === true));
 		if (input.token !== undefined && input.token.trim() !== "") {
-			// Marked first, on disk too: a write that fails or is cut off may leave the old token, the new one or none.
-			if (!unconfirmed && twins.length > 0) {
-				this.#configs = this.#configs.map((c) => (c.id === id ? { ...c, tokenUnconfirmed: true } : c));
-				this.#persist();
-			}
+			// Every row under the id marked first, on disk too, whatever address this save gives: a write that fails or is cut
+			// off may leave the old token, the new one or none, and none of them may go to the address stored until then. A
+			// mark that cannot be written stops the save before the token is.
+			if (twins.some((c) => c.tokenUnconfirmed !== true)) this.#persist(this.#configs.map((c) => (c.id === id ? { ...c, tokenUnconfirmed: true } : c)));
 			await this.#credentials.modify(`mcp-${id}`, async () => ({ type: "api_key", key: input.token!.trim() }));
 			this.#tokens.add(id);
 			unconfirmed = false;
@@ -449,15 +462,14 @@ export class McpServers {
 			id,
 			name,
 			transport: input.transport,
-			...(input.transport === "stdio" ? { command: input.command!.trim(), args: (input.args ?? []).filter((a) => a !== "") } : { url: input.url!.trim() }),
+			...(input.transport === "stdio" ? { command: command!, args: args! } : { url: url! }),
 			...(variables !== undefined && variables.length > 0 ? { variables } : {}),
 			enabled: input.enabled ?? true,
 			...(unconfirmed ? { tokenUnconfirmed: true as const } : {}),
 			...(unconfirmed && withoutToken ? { addedWithoutToken: true as const } : {}),
 			...(variablesUnconfirmed ? { variablesUnconfirmed: true as const } : {}),
 		};
-		this.#configs = [...this.#configs.filter((c) => c.id !== id), config];
-		this.#persist();
+		this.#persist([...this.#configs.filter((c) => c.id !== id), config]);
 		return { config, connecting: this.#connect(config) };
 	}
 
@@ -477,9 +489,8 @@ export class McpServers {
 					throw new Error(`The server was not removed: its variables could not be removed from the Keychain (${error instanceof Error ? error.message : String(error)}).`);
 				}
 			}
+			this.#persist(this.#configs.filter((c) => c.id !== id));
 			this.#live.delete(id);
-			this.#configs = this.#configs.filter((c) => c.id !== id);
-			this.#persist();
 			this.onChange();
 			const ending = this.#end(config, "removed");
 			// Listed until it is gone, so a server added under its id meanwhile is not sent it.
@@ -611,8 +622,7 @@ export class McpServers {
 		const config: McpServerConfig = { ...current, variables: change(current.variables ?? []) };
 		if (config.variables!.length === 0) delete config.variables;
 		if (confirmed) delete config.variablesUnconfirmed;
-		this.#configs = this.#configs.map((c) => (c.id === id ? config : c));
-		this.#persist();
+		this.#persist(this.#configs.map((c) => (c.id === id ? config : c)));
 		return config;
 	}
 
@@ -631,8 +641,7 @@ export class McpServers {
 			const current = this.#configs.find((c) => c.id === config.id);
 			if (current === undefined) return;
 			const fixed = { ...current, variables: (current.variables ?? []).map((variable) => ({ ...variable, set: variable.set && variable.name in kept })) };
-			this.#configs = this.#configs.map((c) => (c.id === config.id ? fixed : c));
-			this.#persist();
+			this.#persist(this.#configs.map((c) => (c.id === config.id ? fixed : c)));
 			this.log(`MCP server ${config.name}: some of its variables had no value in the Keychain, and are shown as not set`);
 		} catch (error) {
 			this.log(`MCP server ${config.name}: its variables could not be read from the Keychain:`, error instanceof Error ? error.message : error);
@@ -887,7 +896,12 @@ export class McpServers {
 		return token?.type === "api_key" ? token.key : undefined;
 	}
 
-	#persist(): void {
-		writeFileSync(this.#path, JSON.stringify(this.#configs, null, "\t"));
+	/**
+	 * Write `next` to mcp.json, and only once it is written take it as the servers: a write that fails leaves them as they
+	 * were, and stops what called it, so no secret is written, and nothing connected, for a change that was not kept (#1747).
+	 */
+	#persist(next: McpServerConfig[]): void {
+		writeFileSync(this.#path, JSON.stringify(next, null, "\t"));
+		this.#configs = next;
 	}
 }
