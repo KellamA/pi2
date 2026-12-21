@@ -2245,12 +2245,21 @@ struct ConnectionTests {
     /// outlasts the drop by seconds, the client's own wait before it connects again passing meanwhile, so that only the
     /// drop's own stop keeps it from a second connection. (A hold on an attach already sent ends with the attach's link,
     /// which the drop closes, and that alone would stop the connection before the client's wait has passed.)
+    ///
+    /// The drop's decision is held before its stop lands, past the client's wait before it dials again, as a busy runner
+    /// held it (#1254, GitHub's job 156571688063, a second connection at both counts): the decision itself, not how soon
+    /// the stop that follows it comes, keeps the client from dialling again. The hold ends early at a second connection.
     @Test func aRelayConnectionKeptForAStopIsNotDialledAgainWhenItDrops() async throws {
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
         let presence = try #require(paired.keys.software?.softwarePresence)
         let relay = PassingRelay(.connected(paired.mac))
         let connection = try Self.connection(paired, relay: relay, dialer: UnansweredDialer())
+        let decided = Mutex(false)
+        connection.whenRelayDropEnds = {
+            decided.withLock { $0 = true }
+            await Self.holdPastTheBackoff { relay.connections.withLock { $0 } }
+        }
         let signed = presence.begun.withLock { $0 }
         presence.signDelay.withLock { $0 = .seconds(4) }
         connection.start()
@@ -2258,6 +2267,7 @@ struct ConnectionTests {
         #expect(await Wait.until(30) { presence.begun.withLock { $0 } > signed }, "the attach over the relay is being signed")
         connection.stop()
         relay.dropAll()
+        #expect(await Wait.until(10) { decided.withLock { $0 } }, "the drop decided to stop the kept connection")
         // Past the client's first wait before it connects again (a second at most), the hold still on.
         try await Task.sleep(for: .seconds(2))
         #expect(relay.connections.withLock { $0 } == 1, "not dialled again while the stop's hold lasts")
@@ -2275,10 +2285,18 @@ struct ConnectionTests {
         options.backoff = RelayBackoff(first: 100, longest: 200)
         let path = try RelayPath(
             mac: try record.mac(), keys: try #require(try paired.keys.keys()), build: RelayBuild("1")!, connector: held, options: options, changed: { _ in })
+        let pathDecided = Mutex(false)
+        path.whenDropEnds.withLock {
+            $0 = {
+                pathDecided.withLock { $0 = true }
+                await Self.holdPastTheBackoff { held.connections.withLock { $0 } }
+            }
+        }
         path.start()
         #expect(await Wait.until { path.status.ready })
         path.holdThisSocketOnly()
         held.dropAll()
+        #expect(await Wait.until(10) { pathDecided.withLock { $0 } }, "the drop decided to stop the kept path")
         try await Task.sleep(for: .seconds(1))
         #expect(held.connections.withLock { $0 } == 1 && path.isStopped, "stopped, not connected again")
 
@@ -2291,6 +2309,14 @@ struct ConnectionTests {
         #expect(await Wait.until { session.status.ready })
         kept.dropAll()
         #expect(await Wait.until { kept.connections.withLock { $0 } == 2 && session.status.ready })
+    }
+
+    /// For a relay path's hook (`RelayPath.whenDropEnds`): holds the drop's decision for two seconds, past the client's
+    /// wait before it dials again (a second at most with the default backoff), or until `connections` counts a second
+    /// connection, which the decision should have kept from coming (#1254).
+    nonisolated static func holdPastTheBackoff(_ connections: @Sendable () -> Int) async {
+        let end = ContinuousClock.now + .seconds(2)
+        while connections() < 2, ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(10)) }
     }
 
     /// The client drops the events its reader has not taken past `RelayOptions.eventBuffer`, closes that socket and opens
@@ -2328,9 +2354,10 @@ struct ConnectionTests {
     }
 
     /// A relay connection kept for a stop's last words (#1188) whose drop the client could not report, the client's word
-    /// that it opens the next socket lost too, so that the next socket's `ready` is the first the path hears of it (#1254,
-    /// from #1274's read). That `ready` is taken for the drop, which stops the kept path as a reported drop does; the path
-    /// is then not marked ready on the next socket, where it would give the tokens again with its client stopping.
+    /// that it opens the next socket lost too (#1254, from #1274's read). The client asks the path before it dials again
+    /// (#1254, from GitHub's job 156571688063): that is taken for the drop, which stops the kept path as a reported drop
+    /// does, closes the channel on it and marks it not ready, and the client is stopped there, with no next socket and
+    /// no hello signed for it. (Before, the client dialled that socket, and its `ready` was the first the path heard.)
     @Test func aKeptConnectionWhoseDropWentUnreportedIsNotMadeReadyAgain() async throws {
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
@@ -2343,8 +2370,8 @@ struct ConnectionTests {
         let linkOpen = Mutex(false)
         let statuses = Mutex<[RelayPath.Status]>([])
         // The reader is held at the first ready, the test's link open, while the relay floods the client's buffer of 2
-        // behind it: the client closes that socket and asks for the next, and its words of both, `disconnected` and
-        // `connecting`, find no room.
+        // behind it: the client closes that socket and would open the next, and its words of both, `disconnected` and
+        // `connecting`, find no room. The reader is let go once the path has said it is not ready.
         let path = try RelayPath(
             mac: try record.mac(), keys: try #require(try paired.keys.keys()), build: RelayBuild("1")!, connector: relay, options: options,
             changed: { status in
@@ -2356,7 +2383,7 @@ struct ConnectionTests {
                 let end = Date().addingTimeInterval(10)
                 while !linkOpen.withLock({ $0 }), Date() < end { usleep(5_000) }
                 relay.floodNow()
-                while relay.connections.withLock({ $0 }) < 2, Date() < end { usleep(5_000) }
+                while statuses.withLock({ $0.count }) < 2, Date() < end { usleep(5_000) }
             })
         path.holdThisSocketOnly()
         path.start()
@@ -2364,19 +2391,16 @@ struct ConnectionTests {
         #expect(await Wait.until(10) { path.status.ready })
         let link = try await path.openLink(within: .seconds(5))
         linkOpen.withLock { $0 = true }
-        // The reader takes the two messages the buffer held; only then does the next socket come ready, with room for its
-        // word.
-        for _ in 0..<2 { #expect(try await link.inbox.next(within: .seconds(10)) != nil) }
-        relay.letTheNextIn()
         #expect(await Wait.until(10) { path.isStopped }, "the drop no one reported stopped the kept path")
         #expect(await Wait.until(10) { link.inbox.isFinished }, "and closed the channel on it")
-        // What the path says after the drop is its client's stop, not a ready on a path already stopped.
-        #expect(await Wait.until(10) { statuses.withLock { $0.count } >= 3 })
-        #expect(
-            statuses.withLock { $0.prefix(3).map(\.ready) } == [true, false, false],
-            "ready, the drop, the stop: \(statuses.withLock { $0.map(\.ready) })")
+        // Past the client's wait before it would dial again, and the reader let go.
+        try await Task.sleep(for: .milliseconds(500))
+        // What the path says after the drop is the drop, and its client's stop if its word found room: never a ready.
+        let said = statuses.withLock { $0.map(\.ready) }
+        #expect(said.count >= 2 && said.first == true && !said.dropFirst().contains(true), "ready, the drop, the stop: \(said)")
         #expect(!path.status.ready)
-        #expect(relay.connections.withLock { $0 } == 2, "the client stopped there")
+        #expect(relay.connections.withLock { $0 } == 1, "not dialled again: the client stopped at its next dial")
+        #expect(relay.closed.withLock { $0 } == 1, "the flooded socket closed by the client")
     }
 
     /// A path the session's `stop()` stopped, its socket's drop reported first, then the next socket's `ready` reaching it
