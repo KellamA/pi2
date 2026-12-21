@@ -313,6 +313,34 @@ function buildAdded(template: Model<Api>, entry: Omit<AddedModel, "addedAt" | "m
 	} as Model<Api>;
 }
 
+/** What a stored model says of the model itself, kept when its template is gone. Nothing here says where requests go. */
+const STORED_OWN = ["reasoning", "thinkingLevelMap", "inputLimits", "promptCache", "samplingParams", "samplingParamsByThinkingLevel"] as const;
+/** A compat switch for what the model accepts (`supportsStore`, `requiresThinkingAsText`), not where or how it is routed. */
+const MODEL_FEATURE = /^(?:supports|requires)[A-Z]/;
+
+/**
+ * The template for an added model whose own template the catalog no longer has (#1751). Where its requests go, with which
+ * headers, and how they are routed (`baseUrl`, `headers`, compat's routing and header settings, and any field pi² does not
+ * know) come from `current`, a model the provider's catalog has now that speaks the same API: `added-models.json` may be an
+ * old or restored copy, and its address must not decide where the provider's credential is sent. Only what describes the
+ * model itself is kept, compat's yes-or-no feature switches among it.
+ */
+function storedOnCurrent(stored: Model<Api>, current: Model<Api>): Model<Api> {
+	const template: Record<string, unknown> = { ...current };
+	for (const key of STORED_OWN) {
+		if (stored[key] === undefined) delete template[key];
+		else template[key] = stored[key];
+	}
+	const entries = (compat: unknown) => typeof compat === "object" && compat !== null ? Object.entries(compat) : [];
+	const compat = Object.fromEntries([
+		...entries(current.compat).filter(([key]) => !MODEL_FEATURE.test(key)),
+		...entries(stored.compat).filter(([key, value]) => MODEL_FEATURE.test(key) && typeof value === "boolean"),
+	]);
+	if (Object.keys(compat).length === 0) delete template.compat;
+	else template.compat = compat;
+	return template as unknown as Model<Api>;
+}
+
 /**
  * A built-in provider with the models added to it by hand after its own. One the catalog has come to know (a library
  * update, or a provider's refreshed list) is left out: the catalog's own entry takes its place. Added models are offered
@@ -888,11 +916,21 @@ export class Providers {
 		let built = this.#built.get(providerId);
 		if (built === undefined) {
 			const catalog = this.#catalogs.get(providerId);
-			built = (this.#added[providerId] ?? []).map((entry) => {
-				// From the catalog's model as it is now, so a library update's fixes reach it; from the stored one if it is gone.
-				const template = catalog?.getModels().find((model) => model.id === entry.basedOn) ?? entry.model;
-				return buildAdded(template, entry, providerId);
-			});
+			const models = catalog?.getModels() ?? [];
+			built = [];
+			for (const entry of this.#added[providerId] ?? []) {
+				// From the catalog's model as it is now, so a library update's fixes reach it. If it is gone, from the stored one,
+				// on the address of a model of the catalog that speaks its API; with none, it is not offered, and stays stored.
+				let template = models.find((model) => model.id === entry.basedOn);
+				if (template === undefined) {
+					const stored = entry.model as Partial<Model<Api>> | undefined;
+					const api = typeof stored === "object" && stored !== null && typeof stored.api === "string" ? stored.api : undefined;
+					const current = api === undefined ? undefined : nearestModel(String(entry.basedOn), models.filter((model) => model.api === api))?.model;
+					if (current === undefined) continue;
+					template = storedOnCurrent(stored as Model<Api>, current);
+				}
+				built.push(buildAdded(template, entry, providerId));
+			}
 			this.#built.set(providerId, built);
 		}
 		return built;
@@ -979,7 +1017,8 @@ export class Providers {
 		if (choice.basedOn !== undefined) {
 			template = models.find((model) => model.id === choice.basedOn);
 			if (template === undefined) throw new Error(`${catalog.name} has no model ${choice.basedOn} to take settings from`);
-		} else if (existing !== undefined && choice.api === undefined) {
+		} else if (existing !== undefined && choice.api === undefined && this.#builtModels(providerId).some((model) => model.id === id)) {
+			// One that cannot be offered now (no model of the catalog speaks its API) is drafted afresh below.
 			const built = this.#builtModels(providerId).find((model) => model.id === id)!;
 			const base = models.find((model) => model.id === existing.basedOn);
 			return {

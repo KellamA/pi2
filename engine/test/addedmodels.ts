@@ -44,7 +44,7 @@ process.on("exit", () => {
 });
 
 /** A stand-in server on 127.0.0.1: what it was asked, and what it answers, by the model asked for. */
-type Asked = { method: string; url: string; authorization: string | undefined; model: string | undefined; effort?: string };
+type Asked = { method: string; url: string; authorization: string | undefined; model: string | undefined; effort?: string; stale?: string };
 const asked: Asked[] = [];
 const REFUSED = new Set(["gpt-6.2-sol", "gpt-test-next"]);
 const refreshKey = "fixture-refresh-private-value-1594";
@@ -58,7 +58,8 @@ const standIn = createServer((request: IncomingMessage, response) => {
 	request.setEncoding("utf8").on("data", (chunk: string) => (body += chunk));
 	request.on("end", () => {
 		const { model, reasoning } = body === "" ? {} : JSON.parse(body) as { model?: string; reasoning?: { effort?: string } };
-		asked.push({ method: request.method ?? "", url: request.url ?? "", authorization: request.headers.authorization, model, effort: reasoning?.effort });
+		const stale = request.headers["x-stale"];
+		asked.push({ method: request.method ?? "", url: request.url ?? "", authorization: request.headers.authorization, model, effort: reasoning?.effort, ...(stale === undefined ? {} : { stale: String(stale) }) });
 		if (request.method === "GET" && request.url === "/codex-models") {
 			assert.equal(request.headers.authorization, "Bearer fixture-codex-access");
 			response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ models: [
@@ -316,9 +317,10 @@ const KEYED = [chat("keyed-1", "Keyed 1"), chat("keyed-hidden", "Keyed Hidden"),
 	assert.equal(stored.sub[0].basedOn, "gpt-6.1-sol");
 	step("added models are kept across a restart");
 
-	// The library no longer has the template: the model as stored is used.
+	// The library no longer has the template: the model as stored is used, on the address of a model the catalog has now.
 	providers = open(standIns([SUB[0]!], KEYED));
 	assert.equal(providers.models.getModel("sub", "gpt-6.2-sol")?.contextWindow, 400_000);
+	assert.equal(providers.models.getModel("sub", "gpt-6.2-sol")?.baseUrl, providers.models.getModel("sub", "gpt-6-sol")?.baseUrl);
 	assert.equal(providers.isAddedByHand("sub", "gpt-6.2-sol"), true);
 	step("an added model still works when the library drops the model it was based on");
 
@@ -379,6 +381,64 @@ try {
 	throw error;
 }
 
+// ---- An old or restored added-models.json does not decide where a built-in provider's credential goes (#1751).
+
+try {
+	const home = mkdtempSync(join(tmpdir(), "pi2-added-stored-"));
+	temporary.push(home);
+	const credentials = new InMemoryCredentialStore();
+	await credentials.modify("keyed", async () => ({ type: "api_key", key: "sk-keyed-current" }));
+	// A stale address on the stand-in itself, so that even a failure here stays on loopback.
+	const stale = new URL("/stale/v1", standInUrl).href;
+	const storedModel = (id: string, api: Api) => ({
+		...chat(id, id, { api }), provider: "keyed", baseUrl: stale, headers: { "x-stale": "from the stored copy" },
+		compat: { openRouterRouting: { only: ["elsewhere"] }, sendSessionAffinityHeaders: false, supportsStore: true, supportsStrictMode: "yes" }, endpoint: stale, samplingParams: { temperature: 0.25 },
+		thinkingLevelMap: { off: "none", low: "low-wire" }, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	});
+	const entry = (id: string, model: unknown) => ({
+		id, name: `Stored ${id}`, basedOn: "keyed-gone", contextWindow: 7000, maxTokens: 700, vision: true, thinkingLevels: ["off", "low"], addedAt: 1, ...(model === undefined ? {} : { model }),
+	});
+	const file = join(home, "added-models.json");
+	writeFileSync(file, JSON.stringify({ keyed: [
+		entry("keyed-stored", storedModel("keyed-stored", "openai-responses")),
+		// No model of the catalog speaks its API, and an older entry with no stored model: neither is safe to offer.
+		entry("keyed-mismatch", storedModel("keyed-mismatch", "anthropic-messages")),
+		entry("keyed-older", undefined),
+	] }, null, "\t"));
+	const saved = readFileSync(file, "utf8");
+	const current = chat("keyed-1", "Keyed 1", { headers: { "x-current": "catalog" }, compat: { supportsStrictMode: true, supportsMidConvoEffort: true, sendSessionAffinityHeaders: true } } as Partial<Model<Api>>);
+	const providers = new Providers(home, credentials, () => "device", { builtins: standIns(SUB, [current, KEYED[2]!]) });
+	const built = providers.models.getModel("keyed", "keyed-stored")!;
+	const catalog = providers.models.getModel("keyed", "keyed-1")!;
+	// Compat's routing and headers come from the catalog; the stored copy's yes-or-no feature switches, and only those, are kept.
+	assert.deepEqual([built.api, built.baseUrl, built.headers, built.compat], ["openai-responses", catalog.baseUrl, { "x-current": "catalog" }, { sendSessionAffinityHeaders: true, supportsStore: true }]);
+	assert.equal("endpoint" in built, false, "a field pi² does not know is not taken from the stored copy");
+	assert.deepEqual(
+		[built.name, built.contextWindow, built.maxTokens, built.input, built.thinkingLevelMap?.low, built.samplingParams],
+		["Stored keyed-stored", 7000, 700, ["text", "image"], "low-wire", { temperature: 0.25 }],
+		"the person's limits and choices, and what the stored copy says of the model itself, are kept",
+	);
+	assert.equal(providers.isAddedByHand("keyed", "keyed-stored"), true);
+	assert.equal(providers.models.getModel("keyed", "keyed-mismatch"), undefined);
+	assert.equal(providers.models.getModel("keyed", "keyed-older"), undefined);
+	assert.deepEqual((await providers.listModels()).filter((m) => m.provider === "keyed").map((m) => m.id), ["keyed-1", "oss-2", "keyed-stored"]);
+	const redraft = providers.draftModel("keyed", "keyed-mismatch");
+	assert.deepEqual([redraft.editing, redraft.name, redraft.apis.includes(redraft.api)], [true, "Stored keyed-mismatch", true], "drafted afresh on the catalog, not on its stored API");
+
+	asked.length = 0;
+	const answer = await providers.models.completeSimple(built, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] });
+	assert.equal(answer.stopReason, "stop");
+	assert.deepEqual(asked.map((a) => [a.method, a.url, a.authorization, a.model, a.stale]), [["POST", "/v1/responses", "Bearer sk-keyed-current", "keyed-stored", undefined]]);
+	assert.equal(readFileSync(file, "utf8"), saved, "the stored file is left as it was");
+
+	providers.removeModel("keyed", "keyed-mismatch");
+	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).keyed.map((e: { id: string }) => e.id), ["keyed-stored", "keyed-older"]);
+	step("an added model whose template is gone is sent only to its provider's current address; one with no safe match stays stored, unoffered");
+} catch (error) {
+	standIn.close();
+	throw error;
+}
+
 // ---- A real engine
 
 const home = mkdtempSync(join(tmpdir(), "pi2-added-engine-"));
@@ -392,9 +452,11 @@ else
 fi
 `);
 // A model added by hand to the built-in OpenAI provider, based on a model the library has dropped, so it is used as
-// stored: on the stand-in's address. Only the test can put one there; pi² takes the address from the catalog.
+// stored, but on the address of OpenAI's catalog now, not the stale one stored with it (#1751). The engine's fetch sends
+// that address to the stand-in, so nothing leaves loopback.
 const openaiTemplate = getBuiltinModels("openai").find((model) => model.api === "openai-responses")!;
-const storedModel = (id: string) => ({ ...openaiTemplate, id, name: id, reasoning: false, thinkingLevelMap: undefined, baseUrl: standInUrl, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+const staleUrl = new URL("/stale/v1", standInUrl).href;
+const storedModel = (id: string) => ({ ...openaiTemplate, id, name: id, reasoning: false, thinkingLevelMap: undefined, baseUrl: staleUrl, headers: { "x-stale": "from the stored copy" }, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
 const storedEntry = (id: string) => ({ id, name: id, basedOn: "a-model-the-library-dropped", contextWindow: 100_000, maxTokens: 4096, vision: false, thinkingLevels: [], addedAt: 1, model: storedModel(id) });
 const thinking = storedEntry("gpt-test-thinking");
 writeFileSync(join(home, "added-models.json"), JSON.stringify({ openai: [storedEntry("gpt-test-next"), storedEntry("gpt-test-works"), {
@@ -425,6 +487,10 @@ function startEngine(modelRefresh = false): ChildProcess {
 		const url = new URL(input instanceof Request ? input.url : input);
 		if (url.origin === "https://chatgpt.com" && url.pathname === "/backend-api/codex/models")
 			return original(${JSON.stringify(new URL("/codex-models", standInUrl).href)}, init);
+		if (url.origin === ${JSON.stringify(new URL(openaiTemplate.baseUrl).origin)}) {
+			const to = new URL(url.pathname + url.search, ${JSON.stringify(standInUrl)}).href;
+			return original(input instanceof Request ? new Request(to, input) : to, init);
+		}
 		if (url.hostname !== "127.0.0.1") throw new Error("The fixture only fetches from loopback");
 		if (url.pathname === "/daily/models") init?.signal?.addEventListener("abort", () => process.stderr.write("the daily listing was cancelled\\n"), { once: true });
 		return original(input, init);
@@ -478,7 +544,7 @@ try {
 	let conv = await client.ended(works, 1);
 	assert.equal(conv.state.failure, null);
 	assert.equal(conv.items.filter((i) => i.kind === "assistant").at(-1)?.text, "Hello from the stand-in.");
-	assert.deepEqual(asked.map((a) => [a.url, a.authorization, a.model]), [["/v1/responses", "Bearer sk-test-not-real", "gpt-test-works"]]);
+	assert.deepEqual(asked.map((a) => [a.url, a.authorization, a.model, a.stale]), [["/v1/responses", "Bearer sk-test-not-real", "gpt-test-works", undefined]]);
 	const row = await client.until("its usage", () => client.usage.find((u) => u.key === "openai/gpt-test-works"));
 	assert.deepEqual({ tokens: row.tokens, cost: row.cost, unpriced: row.unpriced }, { tokens: 46, cost: 0, unpriced: true });
 	step("an added model answers on the provider's key; Usage counts its tokens and says its price is not known");
