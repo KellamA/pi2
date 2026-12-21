@@ -1488,6 +1488,111 @@ public struct EndpointModelProblem: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? { message }
 }
 
+/// Which of an endpoint's models are switched on in Settings' endpoint editor (#1735), and what it lists. A model is on
+/// when the person said so (ticked it, added it by its ID, or fetched the list with nothing on); otherwise when it was
+/// saved with the endpoint as the editor opened; and a model a refresh added to the saved endpoint meanwhile only while
+/// the editor's address is the one saved, since that refresh asked the server there. So a new address never takes the
+/// previous server's models unless the person ticks them, and putting the address back brings them back.
+public struct EndpointModelChoices: Equatable, Sendable {
+    /// Every model the editor lists, in order: those saved as it opened, then each as it came.
+    public private(set) var listed: [String]
+    /// The person's own choice for a model, which nothing else changes.
+    private var said: [String: Bool] = [:]
+    private let opened: Set<String>
+    private var refreshed: Set<String> = []
+
+    /// The editor of an endpoint saved with these models, all on, or of a new one with none.
+    public init(saved ids: [String] = []) {
+        listed = []
+        for id in ids where !listed.contains(id) { listed.append(id) }
+        opened = Set(ids)
+    }
+
+    /// Whether a model is on, with the editor's address as typed and the address the endpoint is saved with now.
+    public func isOn(_ id: String, at address: String, savedAt savedAddress: String?) -> Bool {
+        if let choice = said[id] { return choice }
+        if opened.contains(id) { return true }
+        return refreshed.contains(id) && savedAddress.map { EndpointAddress.same($0, address) } == true
+    }
+
+    /// The models switched on, in the order listed.
+    public func on(at address: String, savedAt savedAddress: String?) -> [String] {
+        listed.filter { isOn($0, at: address, savedAt: savedAddress) }
+    }
+
+    public mutating func set(_ id: String, on: Bool) {
+        if !listed.contains(id) { listed.append(id) }
+        said[id] = on
+    }
+
+    /// The saved endpoint's models now: those a refresh added since the editor opened are listed, and taken as the
+    /// endpoint's own where the person has not said otherwise.
+    public mutating func saved(_ ids: [String]) {
+        for id in ids where !opened.contains(id) {
+            refreshed.insert(id)
+            if !listed.contains(id) { listed.append(id) }
+        }
+    }
+
+    /// The server's list, asked of `asked`, arrived while the editor's address is `address`. It is the list of that
+    /// address alone, so it is dropped if the address was changed meanwhile, and taken if it was put back. When no model
+    /// is on, those the person has not said otherwise of are switched on. Says whether it was taken.
+    @discardableResult
+    public mutating func fetched(_ ids: [String], askedAt asked: String, at address: String, savedAt savedAddress: String?) -> Bool {
+        guard EndpointAddress.same(asked, address) else { return false }
+        let noneOn = on(at: address, savedAt: savedAddress).isEmpty
+        for id in ids where !listed.contains(id) { listed.append(id) }
+        if noneOn { for id in ids where said[id] == nil { said[id] = true } }
+        return true
+    }
+
+    /// A model added by its ID as typed or pasted, switched on, and listed once. Says whether there was an ID to add.
+    @discardableResult
+    public mutating func add(typed: String) -> Bool {
+        guard let id = Self.modelID(typed) else { return false }
+        set(id, on: true)
+        return true
+    }
+
+    /// A model ID as typed or pasted, with what is around it cut as the engine cuts it (JavaScript's `trim`), or nil
+    /// when nothing is left.
+    public static func modelID(_ typed: String) -> String? {
+        let id = EndpointAddress.trimmed(typed)
+        return id.isEmpty ? nil : id
+    }
+}
+
+/// An endpoint's base URL as the engine reads it to save it or ask it for models.
+public enum EndpointAddress {
+    /// The text without the white space and line ends JavaScript's `trim` takes off either end: tab, line feed, line and
+    /// form feeds, carriage return, U+2028, U+2029, U+FEFF and every space separator, but not U+0085.
+    public static func trimmed(_ text: String) -> String {
+        var scalars = Substring(text).unicodeScalars
+        while let first = scalars.first, cut(first) { scalars.removeFirst() }
+        while let last = scalars.last, cut(last) { scalars.removeLast() }
+        return String(scalars)
+    }
+
+    /// The address as the engine asks it: trimmed, without slashes at its end.
+    public static func normalized(_ address: String) -> String {
+        var address = Substring(trimmed(address))
+        while address.hasSuffix("/") { address = address.dropLast() }
+        return String(address)
+    }
+
+    /// Whether the engine would ask the same server at both addresses.
+    public static func same(_ one: String, _ other: String) -> Bool {
+        normalized(one) == normalized(other)
+    }
+
+    private static func cut(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x09...0x0D, 0x2028, 0x2029, 0xFEFF: return true
+        default: return scalar.properties.generalCategory == .spaceSeparator
+        }
+    }
+}
+
 /// An endpoint model's context window as the person types it in the endpoint editor.
 public enum EndpointContextWindow {
     /// From 1 token, as for a model added by hand by its ID (`providers.addModel`), up to the largest whole number the

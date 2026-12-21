@@ -1086,8 +1086,8 @@ struct EndpointSheet: View {
     @State private var baseUrl = ""
     @State private var api = "openai-completions"
     @State private var key = ""
-    @State private var found: [String] = []
-    @State private var chosen: Set<String> = []
+    /// The models listed and which are on; see `EndpointModelChoices` for why one a refresh adds follows the address.
+    @State private var choices = EndpointModelChoices()
     /// What the person changed of each model, by its id: its context window, whether it sees pictures and whether it
     /// thinks. A server cannot be asked the last two, so they are the person's to say. Kept for a model unticked and
     /// ticked again, and through a fetch of the server's list.
@@ -1129,16 +1129,16 @@ struct EndpointSheet: View {
                     SecureField("API key", text: $key, prompt: Text(existing == nil ? "Optional" : "Leave empty to keep the one saved"))
                 }
                 Section {
-                    ForEach(found, id: \.self) { model in
+                    ForEach(choices.listed, id: \.self) { model in
                         Toggle(model, isOn: Binding(
-                            get: { chosen.contains(model) },
-                            set: { if $0 { chosen.insert(model) } else { chosen.remove(model) } }
+                            get: { choices.isOn(model, at: baseUrl, savedAt: savedAddress) },
+                            set: { choices.set(model, on: $0) }
                         ))
                     }
                     HStack {
                         TextField("Add a model by ID", text: $manualModel)
                             .onSubmit(addManual)
-                        Button("Add") { addManual() }.disabled(manualModel.trimmingCharacters(in: .whitespaces).isEmpty)
+                        Button("Add") { addManual() }.disabled(EndpointModelChoices.modelID(manualModel) == nil)
                     }
                     Button(fetching ? "Asking the server…" : "Fetch Models From Server") { fetch() }
                         .disabled(baseUrl.isEmpty || working)
@@ -1149,7 +1149,7 @@ struct EndpointSheet: View {
                         Text("Each model switched on above has its settings below. A context window left blank uses pi²'s default. Switch on Can see pictures for models that take pictures, such as LLaVA, Llama Vision or Qwen-VL: pictures you attach and screenshots from computer use are sent only to those. Switch on Thinks before answering for models that reason, such as Qwen3 or DeepSeek-R1: only those offer thinking levels. pi² cannot ask the server about either, and a model switched on here that cannot do it will answer with an error or ignore it.").formFooter()
                     }
                 }
-                ForEach(found.filter { chosen.contains($0) }, id: \.self) { id in
+                ForEach(chosen, id: \.self) { id in
                     modelSettings(id)
                 }
             }
@@ -1173,16 +1173,24 @@ struct EndpointSheet: View {
             name = existing.name
             baseUrl = existing.baseUrl
             api = existing.api
-            found = saved.map(\.id)
-            chosen = Set(found)
+            choices = EndpointModelChoices(saved: saved.map(\.id))
         }
         .onChange(of: saved.map(\.id)) { _, ids in
-            // A refresh added models to the endpoint while it was being edited: they are its own, so saving keeps them.
-            for id in ids where !found.contains(id) {
-                found.append(id)
-                chosen.insert(id)
-            }
+            // A refresh added models to the endpoint while it was being edited: they are its own, so saving keeps them,
+            // while the address is still the one that refresh asked.
+            choices.saved(ids)
         }
+    }
+
+    /// Where the endpoint is saved now, and so the server a refresh while the editor is open asks; nil when adding one.
+    private var savedAddress: String? {
+        guard let existing else { return nil }
+        return engine.providers.first { $0.id == existing.id }?.endpoint?.baseUrl ?? existing.baseUrl
+    }
+
+    /// The models switched on, in the order listed.
+    private var chosen: [String] {
+        choices.on(at: baseUrl, savedAt: savedAddress)
     }
 
     /// The endpoint's models as the engine has them now, which a refresh may have changed since the editor opened.
@@ -1197,7 +1205,7 @@ struct EndpointSheet: View {
 
     /// The ticked models as they would be saved, in the order listed, or what keeps them from being saved.
     private var toSave: Result<[EndpointModel], EndpointModelProblem> {
-        EndpointModelEdit.models(found.filter { chosen.contains($0) }, saved: saved, edits: edits)
+        EndpointModelEdit.models(chosen, saved: saved, edits: edits)
     }
 
     private var problem: EndpointModelProblem? {
@@ -1239,27 +1247,24 @@ struct EndpointSheet: View {
     }
 
     private func addManual() {
-        let model = manualModel.trimmingCharacters(in: .whitespaces)
-        guard !model.isEmpty else { return }
-        if !found.contains(model) { found.append(model) }
-        chosen.insert(model)
-        manualModel = ""
+        if choices.add(typed: manualModel) { manualModel = "" }
     }
 
     private func fetch() {
         working = true
         fetching = true
         error = nil
+        let asked = baseUrl
         Task {
             defer {
                 working = false
                 fetching = false
             }
             do {
-                let result = try await engine.call("endpoints.probe", ["baseUrl": baseUrl, "key": key])
+                let result = try await engine.call("endpoints.probe", ["baseUrl": asked, "key": key])
                 let models = (result["models"]?.arrayValue ?? []).compactMap(\.stringValue)
-                for model in models where !found.contains(model) { found.append(model) }
-                if chosen.isEmpty { chosen = Set(models) }
+                // The list of the address asked; dropped if the address was changed while it was asked.
+                choices.fetched(models, askedAt: asked, at: baseUrl, savedAt: savedAddress)
             } catch {
                 self.error = error.localizedDescription
             }
