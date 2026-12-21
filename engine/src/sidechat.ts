@@ -967,6 +967,24 @@ export function noModelWords(text: string | null | undefined, meta: Meta | undef
 	return meta?.deleted === true || meta?.archivedAt !== undefined ? NO_SIDE_CHAT_MODEL_THEN : NO_SIDE_CHAT_MODEL;
 }
 
+/** What a choice held while pi² cannot read its provider's added models says (#1751), handed over by conversationevents.ts. */
+let addedUnchecked: (model: ModelRef) => string | undefined = () => undefined;
+
+/** conversationevents.ts, as it is wired: so that this file need not import it, which imports this one. */
+export function wireAddedUnchecked(check: typeof addedUnchecked): void {
+	addedUnchecked = check;
+}
+
+/**
+ * What an open side chat says of a choice held while pi² cannot read its provider's added models (#1751,
+ * `Providers.addedUnchecked`): that pi² cannot check it and sent nothing elsewhere, and to choose another; not that it was
+ * added by hand, nor anything of a sign-in, which would not set it up. Undefined for any other model.
+ */
+function uncheckedWords(model: ModelRef): string | undefined {
+	const words = addedUnchecked(model);
+	return words === undefined ? undefined : `${words} Choose another model in the menu below, then ask again.`;
+}
+
 /** The unavailable model is the one pi durable named, not the agent's model, which can change before another question is taken. */
 function staleModelFailure(failure: Pick<RunFailure, "reason" | "detail"> | undefined, meta: Meta) {
 	if (failure?.reason !== "no_model" || failure.detail === undefined) return {};
@@ -975,6 +993,8 @@ function staleModelFailure(failure: Pick<RunFailure, "reason" | "detail"> | unde
 	if (named === null) return {};
 	const model = { provider: named[1]!, modelId: named[2]! };
 	if (isNoModel(model) || isOffered(model)) return {};
+	const unchecked = isOpenSideChat(meta) ? uncheckedWords(model) : undefined;
+	if (unchecked !== undefined) return { failure: { reason: failure.reason, detail: unchecked } };
 	const detail = isOpenSideChat(meta)
 		? "The side chat's model is no longer offered: choose another in the menu below, or sign in to its provider again in Settings › Providers, then ask again."
 		: "The side chat's model was no longer offered when this was asked.";
@@ -1332,7 +1352,10 @@ export const sideChat: Feature = (given, running) => {
 			const failure = staleModelFailure(runFailure, meta);
 			if (!isOpenSideChat(meta) || parts === undefined) return failure;
 			const { next, from, gone } = sideChatNext(meta.sideChat.projectId);
-			return { ...failure, sideChatModel: { from, gone, next: from === "none" ? null : { ...next.model, thinkingLevel: next.thinkingLevel } } };
+			// Ended on the stand-in because the choice first passed by is held while pi² cannot read its provider's added
+			// models (#1751): said so, as for the model itself above, not as a sign-in.
+			const unchecked = from === "none" && gone !== null && runFailure?.reason === "no_model" && noModelWords(runFailure.detail, meta) !== undefined ? uncheckedWords(gone) : undefined;
+			return { ...failure, ...(unchecked === undefined ? {} : { failure: { reason: "no_model", detail: unchecked } }), sideChatModel: { from, gone, next: from === "none" ? null : { ...next.model, thinkingLevel: next.thinkingLevel } } };
 		},
 		// Every change of a provider is announced through here too: the count moves (again, for those main.ts moved first).
 		providersChanged: () => {

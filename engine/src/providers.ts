@@ -1081,6 +1081,17 @@ export class Providers {
 		return this.#addedEntry(providerId, id) !== undefined && !this.#builtModels(providerId).some((model) => model.id === id);
 	}
 
+	/**
+	 * For an `id` held only because pi² cannot read what it saved of `providerId`'s added models (#1751), so that its catalog
+	 * does not list it and nothing says whether it was ever added: what a conversation that stopped on it is told. Never
+	 * that it was added by hand, which pi² cannot know, nor anything of the file. Undefined for any other model.
+	 */
+	addedUnchecked(providerId: string, id: string): string | undefined {
+		const catalog = this.#catalogs.get(providerId);
+		if (catalog === undefined || !this.#unreadable(providerId) || catalog.getModels().some((model) => model.id === id)) return undefined;
+		return `pi² cannot read the list it saved of the models added to ${catalog.name}, so it cannot check ${id}, which ${catalog.name}'s own list does not have. pi² has not sent this to any other model.`;
+	}
+
 	/** Whether an added model is still in use as added, so its price is not known. */
 	isAddedModel(providerId: string, id: string): boolean {
 		return this.#addedEntry(providerId, id) !== undefined || this.#endpointModel(providerId, id)?.found === "refresh";

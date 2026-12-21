@@ -521,6 +521,11 @@ try {
 		["constructor", "x"], ["toString", "x"], ["__proto__", "x"], ["hasOwnProperty", "x"],
 	];
 	assert.deepEqual(ids.map(([provider, id]) => providers.heldAdded(provider, id)), [true, true, true, false, false, false, false, false, false, false]);
+	// Of those, the ones held only because Keyed's list cannot be read are said to be unchecked, never added by hand; the
+	// one held from Sub's readable list keeps its own words (conversationevents.ts).
+	const unchecked = (id: string) => `pi² cannot read the list it saved of the models added to Keyed, so it cannot check ${id}, which Keyed's own list does not have. pi² has not sent this to any other model.`;
+	assert.deepEqual(ids.map(([provider, id]) => providers.addedUnchecked(provider, id)), [undefined, unchecked("keyed-alone"), unchecked("never-seen"), ...Array(7).fill(undefined)]);
+	assert.doesNotMatch(unchecked("x"), /added by hand|added-models|json|[{}\[\]\/\\]/i);
 	for (const provider of ["constructor", "toString", "valueOf"]) {
 		assert.deepEqual([providers.isAddedModel(provider, "x"), providers.isAddedByHand(provider, "x"), providers.isUnlisted(provider, "x")], [false, false, false]);
 		assert.throws(() => providers.removeModel(provider, "x"), /x was not added by hand/);
@@ -574,6 +579,7 @@ try {
 			providers = open();
 			assert.deepEqual(["keyed-2", "never-seen"].map((id) => providers.heldAdded("keyed", id)), [true, true], what);
 			assert.deepEqual([providers.heldAdded("sub", "never-seen"), providers.heldAdded("keyed", "keyed-1"), providers.heldAdded("demo", "never-seen")], [true, false, false], what);
+			assert.deepEqual([providers.addedUnchecked("keyed", "keyed-2"), providers.addedUnchecked("keyed", "keyed-1"), providers.addedUnchecked("demo", "never-seen")], [unchecked("keyed-2"), undefined, undefined], what);
 			assert.equal(providers.models.getModel("keyed", "keyed-2"), undefined, what);
 			assert.ok((await providers.listModels()).some((m) => m.provider === "keyed" && m.id === "keyed-1"), what);
 			await refusesKeyed(providers);
@@ -590,6 +596,7 @@ try {
 	await refusesKeyed(providers);
 	assert.equal(readFileSync(file, "utf8"), nullBytes);
 	assert.deepEqual([providers.models.getModel("sub", "gpt-6.2-sol")?.name, providers.heldAdded("keyed", "never-seen"), providers.heldAdded("sub", "never-seen")], ["First", true, false]);
+	assert.deepEqual([providers.addedUnchecked("keyed", "never-seen"), providers.addedUnchecked("sub", "never-seen")], [unchecked("never-seen"), undefined]);
 	await providers.addModel({ provider: "sub", id: "gpt-6.3-sol", basedOn: "gpt-6.1-sol", contextWindow: 2000, maxTokens: 500, vision: false, thinkingLevels: [] });
 	providers = open();
 	assert.deepEqual([saved().keyed, saved().sub.map((entry: { id: string }) => entry.id)], [null, ["gpt-6.2-sol", "gpt-6.3-sol"]]);
@@ -1037,6 +1044,30 @@ try {
 	assert.deepEqual([settingsPath, endpointsPath].map((path) => readFileSync(path, "utf8")), beforeStop);
 	assert.equal(client.events.providers, beforeEvent, "no provider event was announced after the held listing");
 	step("engine shutdown also cancels a Mac-started listing without writing or announcing");
+
+	// OpenAI's added models saved as something pi² cannot read, as a restore may leave them: a conversation on one of them
+	// is held, says plainly that pi² cannot check the model (not that it was added by hand), sends nothing, and the file is
+	// kept byte for byte (#1751). The same state is what a paired iPhone is sent.
+	const addedPath = join(home, "added-models.json");
+	const unreadableBytes = JSON.stringify({ ...JSON.parse(readFileSync(addedPath, "utf8")), openai: null });
+	writeFileSync(addedPath, unreadableBytes);
+	engine = startEngine();
+	client = await Client.connect(engine, home);
+	await client.call("conversation.open", { id: works });
+	await client.until("the conversation opened", () => client.conversations.get(works));
+	const sentBefore = asked.length;
+	await client.call("submit", { id: works, text: "On a list pi² cannot read" });
+	conv = await client.ended(works, 2);
+	assert.deepEqual([conv.state.failure?.reason, conv.state.agent.model], ["no_model", { provider: "openai", modelId: "gpt-test-works" }]);
+	assert.equal(
+		conv.state.failure?.detail,
+		"pi² cannot read the list it saved of the models added to OpenAI, so it cannot check gpt-test-works, which OpenAI's own list does not have. pi² has not sent this to any other model. Choose another model from the toolbar, then press Continue.",
+	);
+	assert.equal(asked.length, sentBefore, "nothing was sent for a model pi² cannot check");
+	client.close();
+	await stop(engine);
+	assert.equal(readFileSync(addedPath, "utf8"), unreadableBytes, "the list it cannot read is kept as it was");
+	step("a conversation on a model pi² cannot check while its provider's added models cannot be read is held and says so, not that it was added by hand");
 } finally {
 	await stop(engine);
 	standIn.close();

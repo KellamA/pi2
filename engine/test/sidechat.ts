@@ -1472,6 +1472,34 @@ try {
 	const pickedAdded = await heldIn(ns, "Only on the model picked.");
 	assert.deepEqual([pickedAdded.sideChatModel, pickedAdded.failure.detail], [{ from: "none", gone: added, next: null }, noneOffered], "the model last picked, offered, is not taken in its place");
 	assert.deepEqual([chosenFor(N)?.model, lastPicked()?.model], [added, demoText], "the choices are kept as they were");
+	// Then groq's added models saved as something pi² cannot read: the pick is still held, and said as one pi² cannot
+	// check, not as one added by hand nor as a sign-in; the file is kept byte for byte, and put back after (#1751).
+	const restart = async () => {
+		c.close();
+		await stop(engine);
+	};
+	const reopen = async () => {
+		engine = boot();
+		c = client = await Client.connect(engine, home);
+		await c.until("first events after the restart", () => c.events.agents && c.events.projects && c.events.library && c.events.providers);
+		await c.open(ns);
+		await c.open(anew.id);
+		await c.until("the pick held, once what is offered is known", () => c.state(ns)?.sideChatModel?.from === "none");
+	};
+	await restart();
+	const readableAdded = readFileSync(addedFile, "utf8");
+	const unreadableAdded = JSON.stringify({ ...addedSaved, groq: null });
+	writeFileSync(addedFile, unreadableAdded);
+	await reopen();
+	const groqName = c.events.providers.providers.find((provider: Event) => provider.id === "groq").name as string;
+	const unchecked = `pi² cannot read the list it saved of the models added to ${groqName}, so it cannot check ${added.modelId}, which ${groqName}'s own list does not have. pi² has not sent this to any other model. Choose another model in the menu below, then ask again.`;
+	const pickedUnchecked = await heldIn(ns, "Only on the model pi² cannot check.");
+	assert.deepEqual([pickedUnchecked.sideChatModel, pickedUnchecked.failure.detail], [{ from: "none", gone: added, next: null }, unchecked], "the model last picked, offered, is not taken in its place");
+	assert.deepEqual([chosenFor(N)?.model, lastPicked()?.model], [added, demoText], "the choices are kept as they were");
+	await restart();
+	assert.equal(readFileSync(addedFile, "utf8"), unreadableAdded, "the list pi² cannot read is kept as it was");
+	writeFileSync(addedFile, readableAdded);
+	await reopen();
 	await c.call("conversation.configure", { id: ns, model: demoText });
 	await c.answer(ns, "And on the model chosen now?");
 	assert.equal(c.items(ns, "assistant").at(-1)!.model, "demo-text");
