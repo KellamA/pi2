@@ -58,7 +58,9 @@ struct SideChatTests {
         let none = SideChatReading(id: id, state: noModel, archived: [], models: models)
         #expect(none.source == SideChatReading.Source.none && none.modelLabel == "No model available")
         #expect(none.thinkingLabel == nil && none.selectedModel == nil && none.modelGroups.count == 2)
-        #expect(none.goneLine?.contains("no other model") == true)
+        // Nothing in its place, for a reason the phone cannot tell (an added model held, a sign-out): neutral words (#1736).
+        let neutral = "Old model is not offered now, and the side chat uses no other model in its place: choose one that is offered in the menu below, then ask again. A model your Mac does not offer yet is connected on the Mac, in Settings › Providers."
+        #expect(none.goneLine == neutral)
         // A model that ran on the Mac and is gone is held, no later choice tried (#1736): no sign-in is suggested.
         let local = ["provider": "local", "modelId": "qwen3-8b"]
         let heldState = try decoded(ConversationState.self, state(["sideChatModel": ["from": "none", "gone": local, "next": NSNull()] as [String: Any]]))
@@ -67,7 +69,13 @@ struct SideChatTests {
         // Its menu's help says it was held, not that none is offered, and nothing of signing in or setting it up again.
         #expect(held.modelHelp == "The model for this project’s side chats, from the next question. The one picked was run on your Mac by an earlier pi², and no other is used in its place.")
         #expect(SideChatModelMenus.origin(held.modelHelp) == "The one picked was run on your Mac by an earlier pi², and no other is used in its place.")
-        #expect(none.modelHelp.hasSuffix("None it could use is offered now."), "a model of another provider keeps its words")
+        #expect(none.modelHelp == "The model for this project’s side chats, from the next question. The model it would take is not offered now, and no other is used in its place.")
+        // Before the Mac's models are sent, a model of this Mac's is not established as held: the same neutral words.
+        let early = SideChatReading(id: id, state: heldState, archived: [], models: [])
+        #expect(early.goneLine == "qwen3-8b" + String(neutral.dropFirst("Old model".count)) && early.modelHelp == none.modelHelp)
+        for words in [none.modelHelp, none.goneLine ?? "", early.modelHelp, early.goneLine ?? ""] {
+            #expect(!words.contains("sign in") && !words.contains("could use is") && !words.contains("earlier pi²"), "\(words)")
+        }
         for words in [held.modelHelp, held.goneLine ?? ""] {
             #expect(!words.contains("sign in") && !words.contains("set up"), "\(words)")
         }

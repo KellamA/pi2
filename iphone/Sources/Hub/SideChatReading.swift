@@ -39,7 +39,8 @@ struct SideChatReading {
         case .some(.orchestrator): "None is picked, so it is the orchestrator’s."
         // Held, no other tried (#1736): others may well be offered.
         case .some(.none) where LocalModelGone.heldBySideChat(choice, in: models) != nil: LocalModelGone.sideChatOrigin(onPhone: true)
-        case .some(.none): "None it could use is offered now."
+        // Held for another reason, a list not sent yet, or nothing offered: the client cannot tell which (#1736).
+        case .some(.none): LocalModelGone.sideChatNoneOrigin
         case nil: ""
         }
         modelHelp = ["The model for this project’s side chats, from the next question.", origin].filter { !$0.isEmpty }.joined(separator: " ")
@@ -51,7 +52,8 @@ struct SideChatReading {
                 // Held, no later choice tried in its place (#1736): no sign-in brings it back.
                 goneLine = LocalModelGone.words(gone, .sideChat, onPhone: true)
             } else {
-                goneLine = "\(chosen) is not offered now, and no other model the side chat could use is: sign in to its provider again in Settings › Providers on your Mac, or choose a model that is offered below."
+                // Nothing in its place, for a reason the client cannot tell: no sign-in, and no claim that none is offered.
+                goneLine = LocalModelGone.sideChatNotOffered(chosen, onPhone: true)
             }
         } else {
             goneLine = nil

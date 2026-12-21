@@ -71,6 +71,20 @@ public enum LocalModelGone {
         "The one picked was run on \(onPhone ? "your" : "this") Mac by an earlier pi², and no other is used in its place."
     }
 
+    /// Where the side chat's model comes from, in its menu's help, when the engine ended its next question on no model
+    /// (`from` "none") and has not shown it held one that ran on this Mac: a choice held for another reason (one added by
+    /// hand that pi² cannot set up now), a model of this Mac's before the Mac's list is sent, or every choice not offered.
+    /// The client cannot tell which, so it says neither that no other model is offered nor that a sign-in brings it back.
+    public static let sideChatNoneOrigin = "The model it would take is not offered now, and no other is used in its place."
+
+    /// The side chat's line beside a choice not offered when the engine runs no other in its place (`from` "none") and
+    /// has not shown it held one that ran on this Mac (`sideChatNoneOrigin` says why it is neutral). Choosing a model
+    /// offered is what is sure to answer the next question.
+    public static func sideChatNotOffered(_ name: String, onPhone: Bool = false) -> String {
+        let line = "\(name) is not offered now, and the side chat uses no other model in its place: choose one that is offered in the menu below, then ask again."
+        return line + (onPhone ? " " + connectOnTheMac : "")
+    }
+
     /// The phone's line under a model menu's title, where there is no room for the whole of `words`.
     public static let phoneMenuNote = "An earlier pi² ran it on your Mac. Choose another model."
 

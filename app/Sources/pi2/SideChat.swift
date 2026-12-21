@@ -26,17 +26,17 @@ enum SideChatWords {
         case "last"?: "None is picked for this project, so it is the one last picked for any side chat."
         // Held, no other tried (#1736): others may well be offered.
         case "none"? where LocalModelGone.heldBySideChat(source, in: models) != nil: LocalModelGone.sideChatOrigin()
-        case "none"?: "None it could use is offered now."
+        // Held for another reason, a list not sent yet, or nothing offered: the client cannot tell which (#1736).
+        case "none"?: LocalModelGone.sideChatNoneOrigin
         default: "None is picked, so it is the orchestrator’s."
         }
         return "The model for this project’s side chats, from the next question. \(now)"
     }
 
-    /// A model chosen for the side chat that is not offered now, and what it answers on instead (#1347).
+    /// A model chosen for the side chat that is not offered now, and what it answers on instead (#1347). With nothing in
+    /// its place, neither a sign-in nor that no other model is offered is said: it may be held (#1736).
     static func gone(_ chosen: String, using: String?) -> String {
-        guard let using else {
-            return "\(chosen) is not offered now, and no other model the side chat could use is: sign in to its provider again in Settings › Providers, or choose a model that is offered below."
-        }
+        guard let using else { return LocalModelGone.sideChatNotOffered(chosen) }
         return "\(chosen) is not offered now: its provider is signed out or the model was removed. The next question is answered on \(using) instead; choose another model below, or connect it in Settings."
     }
 }

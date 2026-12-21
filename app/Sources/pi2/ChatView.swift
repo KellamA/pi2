@@ -686,7 +686,8 @@ struct ModelMenu: View {
 
     private var menuHelp: String {
         if noneOffered, let held { return LocalModelGone.words(held, .sideChat) }
-        if noneOffered { return "No model the side chat could use is offered now. Choose one that is, or sign in again in Settings › Providers." }
+        // Held for another reason, a list not sent yet, or nothing offered: said neutrally, as the phone does (#1736).
+        if noneOffered { return help ?? LocalModelGone.sideChatNoneOrigin }
         // A model that ran on this Mac is held, not passed by (#1736): connecting a provider brings it back no more.
         if let held = model, LocalModelGone.isGone(held, in: engine.allModels) { return LocalModelGone.words(held, .conversation) }
         if current == nil && model != nil { return "This model's provider is not connected. Pick another model or connect it in Settings." }

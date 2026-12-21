@@ -79,5 +79,16 @@ func checkLocalModelGone() {
           LocalModelGone.phoneMenuNote == "An earlier pi² ran it on your Mac. Choose another model." else {
         fail("local model gone: the side chat's origin or the phone's menu note is \(LocalModelGone.sideChatOrigin()) / \(LocalModelGone.phoneMenuNote)")
     }
+    // Ended on no model for a reason the client cannot tell (an added model held, a list not sent, a sign-out): both apps
+    // say so neutrally, neither that no other model is offered nor that signing in brings it back.
+    let neutral = "Old model is not offered now, and the side chat uses no other model in its place: choose one that is offered in the menu below, then ask again."
+    guard LocalModelGone.sideChatNoneOrigin == "The model it would take is not offered now, and no other is used in its place.",
+          LocalModelGone.sideChatNotOffered("Old model") == neutral,
+          LocalModelGone.sideChatNotOffered("Old model", onPhone: true) == neutral + " A model your Mac does not offer yet is connected on the Mac, in Settings › Providers." else {
+        fail("local model gone: the side chat's neutral words are \(LocalModelGone.sideChatNoneOrigin) / \(LocalModelGone.sideChatNotOffered("Old model", onPhone: true))")
+    }
+    for words in [LocalModelGone.sideChatNoneOrigin, LocalModelGone.sideChatNotOffered("Old model"), LocalModelGone.sideChatNotOffered("Old model", onPhone: true)] {
+        guard !words.contains("sign in"), !words.contains("could use is"), !words.contains("earlier pi²") else { fail("local model gone: \(words) is not neutral") }
+    }
     print("pi2-client-check: a model that ran on this Mac and is gone is said to be held, with where to choose another, on the Mac and the phone")
 }
