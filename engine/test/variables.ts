@@ -13,7 +13,8 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { agentsEvent } from "../src/appevents.ts";
 import { createBackup, restoreBackup } from "../src/backup.ts";
 import type { Host } from "../src/extensions.ts";
-import type { Engine } from "../src/features.ts";
+import type { Client } from "../src/clients.ts";
+import type { Engine, FeatureParts } from "../src/features.ts";
 import { agents, setAgents } from "../src/indexes.ts";
 import { agentRequests, makeStarters, wireAgentRequests } from "../src/agentrequests.ts";
 import { Memory } from "../src/knowledge.ts";
@@ -184,8 +185,8 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 		}),
 		retired: async () => Object.values((await db.snapshot(OwnerDoc, context) as { retired?: Record<string, unknown> } | undefined)?.retired ?? {}),
 		left: async () => Object.values((await db.snapshot(OwnerDoc, context))?.left ?? {}),
-		/** agents.save, agents.duplicate and agents.delete as the engine answers them, on this database and feature. */
-		wire: () => wireAgentRequests({ harness: db, context, log: (...parts: unknown[]) => { logs.push(parts); }, host: { features: [feature] } as unknown as Host }),
+		/** agents.save, agents.duplicate and agents.delete as the engine answers them, on this database and feature, and `more`. */
+		wire: (...more: FeatureParts[]) => wireAgentRequests({ harness: db, context, log: (...parts: unknown[]) => { logs.push(parts); }, host: { features: [feature, ...more] } as unknown as Host }),
 		dup: () => feature.agentDuplicated!(lead, copy), forget: (id: string) => feature.deletingAgent!(id), stamp: () => db.snapshot(StampDoc, context),
 		/** The agent's own item, if it has one. */
 		accountOf: async (id: string) => { const owner = (await db.snapshot(OwnerDoc, context))?.agents[id]; return owner === undefined ? undefined : `variables/owner/${owner}`; },
@@ -882,6 +883,91 @@ test("a new template never takes an id deleted or still named; an edit keeps its
 	assert.equal(await save({ name: "Helper" }), "helper-4");
 	assert.deepEqual(await retired(), [helper, replacement, copies[0], "helper-3"]);
 });
+
+// #1765: an edit is begun on the engine's reading of the agents, and saved in a commit that may come after a delete's.
+const phone = { device: { id: "stand-in-phone", session: "stand-in-session" } } as unknown as Client;
+for (const [from, client] of [["the Mac", undefined], ["a paired phone", phone]] as const) {
+	test(`an edit from ${from} begun before a delete never puts the agent back; a refused delete and an ordinary edit keep it`, async (t) => {
+		const f = await fixture(t);
+		t.mock.method(Date, "now", () => 1_000);
+		// Another feature's check, in the delete's own commit: held there, and refusing it when told to.
+		let entered = latch(), release = latch(), refuse: string | undefined;
+		f.wire({ agentDeletingIn: async () => { entered.resolve(); await release.promise; return refuse; } });
+		const save = async (agent: Record<string, unknown>) => (await agentRequests["agents.save"]!({ agent }, client) as { id: string }).id;
+		const stored = () => f.commit(async (tx) => JSON.parse(JSON.stringify(await tx.doc(Agents))) as { agents: typeof agents; retired?: string[] });
+		/** A delete of `id` held in its commit, and an edit begun meanwhile, waiting behind it. */
+		const race = async (id: string) => {
+			entered = latch(); release = latch();
+			const deleting = agentRequests["agents.delete"]!({ id }, client);
+			const settled = [deleting.then(() => "deleted", String)];
+			await entered.promise;
+			assert.ok(agents[id], "the edit begins while the engine still has the agent");
+			settled.push(save({ id, name: "Helper", description: "Edited late" }).then(() => "saved", String));
+			release.resolve();
+			const outcome = await Promise.all(settled);
+			await f.refresh();
+			return outcome;
+		};
+
+		// An ordinary edit.
+		const helper = await save({ name: "Helper" });
+		await f.refresh();
+		const made = agents[helper]!.incarnation!;
+		assert.equal(await save({ id: helper, name: "Helper", description: "Edited" }), helper);
+		await f.refresh();
+		assert.deepEqual([agents[helper]!.description, agents[helper]!.incarnation], ["Edited", made]);
+		await f.request("set", A, a, helper);
+
+		// The delete refused in its commit: the agent stays, and the edit behind it is saved.
+		refuse = "stand-in refused the delete";
+		assert.deepEqual(await race(helper), ["Error: stand-in refused the delete", "saved"]);
+		assert.deepEqual([agents[helper]!.description, agents[helper]!.incarnation, agents[helper]!.variables], ["Edited late", made, [{ name: A, set: true }]]);
+		assert.equal((await stored()).retired, undefined);
+
+		// The delete stored: the edit behind it is refused, and changes and logs nothing.
+		refuse = undefined;
+		const others = Object.keys(agents).filter((id) => id !== helper), logged = f.logs.length;
+		assert.deepEqual(await race(helper), ["deleted", `Error: Unknown agent: ${helper}`]);
+		const after = await stored();
+		assert.deepEqual([Object.keys(after.agents), after.retired], [others, [helper]]);
+		assert.equal(await f.accountOf(helper), undefined);
+		assert.equal(f.logs.length, logged);
+		assert.equal(await save({ name: "Helper" }), "helper-2", "the id stays retired");
+		await f.refresh();
+
+		// Another agent at the id, made at the very same time and by the same name, by the time the edit's commit runs: with
+		// another incarnation, or with one where the first had none and its id was retired. It is left as it is.
+		for (const had of [agents["helper-2"]!.incarnation, undefined]) {
+			await f.commit(async (tx) => {
+				const agent = (await tx.doc(Agents)).agents["helper-2"]!;
+				if (had === undefined) delete agent.incarnation;
+			});
+			await f.refresh();
+			assert.equal(agents["helper-2"]!.incarnation, had);
+			const replacing = f.commit(async (tx) => {
+				const doc = await tx.doc(Agents);
+				doc.agents["helper-2"]!.incarnation = randomUUID();
+				if (doc.retired?.includes("helper-2") !== true) doc.retired = [...(doc.retired ?? []), "helper-2"];
+			});
+			const late = assert.rejects(save({ id: "helper-2", name: "Helper", description: "For the first" }), /^Error: Unknown agent: helper-2$/);
+			await Promise.all([replacing, late]);
+			await f.refresh();
+			assert.deepEqual([agents["helper-2"]!.description, agents["helper-2"]!.createdAt], ["", 1_000]);
+			assert.notEqual(agents["helper-2"]!.incarnation, had);
+		}
+		assert.equal(await save({ id: "helper-2", name: "Helper", description: "For this one" }), "helper-2", "an edit begun on it is its own");
+
+		// The same agent, given its first incarnation while the edit waits: saved, and it keeps that one.
+		assert.equal(agents[copy]!.incarnation, undefined);
+		const binding = f.commit((tx) => bindCopySource(tx, lead, copy, [A]));
+		const saving = save({ id: copy, name: copy, description: "Edited" });
+		await Promise.all([binding, saving]);
+		await f.refresh();
+		assert.equal(agents[copy]!.description, "Edited");
+		assert.ok(uuid.test(agents[copy]!.incarnation!));
+		assert.ok(!JSON.stringify(f.logs).includes(made), "no incarnation logged");
+	});
+}
 
 // #1765: ids named only by another agent's delegates or maker, or only as the copy in carrying over's records, synthetic.
 test("a new template passes by an id only an agent's delegates or madeBy, or carrying over's copy side, names", async (t) => {

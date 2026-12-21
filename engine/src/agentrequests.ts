@@ -89,6 +89,15 @@ async function checkedIn(ask: (feature: FeatureParts) => Promise<string | undefi
 	}
 }
 
+/**
+ * Whether `stored`, the agent of the id in the commit that saves it, is still `began`, the one the save began with
+ * (#1765): made at the same time, and of the same incarnation. One that had none may have been given its own since, as
+ * variables.ts first records anything for it; so may another agent given the id, which only an id `agents.delete` retired
+ * can be, so with the id retired that is refused.
+ */
+const stillTheAgent = (began: AgentProfile, stored: AgentProfile, retired: boolean): boolean =>
+	stored.createdAt === began.createdAt && (stored.incarnation === began.incarnation || (began.incarnation === undefined && !retired));
+
 /** A text a mask made, which a phone may send back only for the folder it stands for, never as a folder of its own. */
 const shownMasked = (path: string) => path.includes(KEY_HIDDEN) || path.includes(SECRET_HIDDEN);
 
@@ -194,7 +203,9 @@ async function saveAgentAsWas(
 	let input = given;
 	let name = typeof input?.name === "string" ? input.name.trim() : "";
 	if (input === undefined || name === "") throw new Error("Give the agent a name");
-	if (input.id !== undefined && agents[input.id] === undefined) throw new Error(`Unknown agent: ${input.id}`);
+	// The agent the save is for, as it begins, before anything is awaited: the commit saves that one or none (#1765).
+	const began = input.id === undefined ? undefined : agents[input.id];
+	if (input.id !== undefined && began === undefined) throw new Error(`Unknown agent: ${input.id}`);
 	// The project it is in: a new one's as the engine makes it, never as the app sends it (docs/projects.md, 3.3).
 	const project = input.id === undefined ? options.project : agents[input.id]?.projectId;
 	const member = options.copyOf ?? input.id;
@@ -286,6 +297,11 @@ async function saveAgentAsWas(
 	// In the caller's commit when it gives one (a change an agent makes through a tool, recorded with it: changes.ts).
 	const write = async (tx: Tx) => {
 		const doc = await tx.doc(Agents);
+		// Deleted since the save began, or its id another agent's now (#1765): nothing is saved, so no edit puts an agent back
+		// at an id its delete retired.
+		if (began !== undefined && !(Object.hasOwn(doc.agents, id) && stillTheAgent(began, doc.agents[id]!, doc.retired?.includes(id) === true))) {
+			throw new Error(`Unknown agent: ${id}`);
+		}
 		if (input.id === undefined) {
 			const base = name;
 			const taken = () => Object.values(doc.agents).some((other) => other.projectId === project && other.name.toLowerCase() === name.toLowerCase());
