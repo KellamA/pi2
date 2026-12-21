@@ -65,7 +65,7 @@ struct ProjectsSidebar: View {
                     ActivityRowBadge(engine: engine)
                 }
                 .tag(Selection.activity)
-                .help("Background commands left running and models running on this Mac")
+                .help("Background commands left running by agents")
                 HStack(spacing: 8) {
                     Image(systemName: "chart.bar").foregroundStyle(Theme.tx2).frame(width: 20)
                     Text("Usage").lineLimit(1).layoutPriority(1)

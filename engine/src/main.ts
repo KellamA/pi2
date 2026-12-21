@@ -835,9 +835,9 @@ function sideChatOrchestrator(projectId: string): { model: ModelRef; thinkingLev
 }
 
 /**
- * A provider changed (a sign-in or out, an endpoint or a model added or taken away, a local model set up): the side
- * chat's count of changes moves at once, before the providers are asked anything, so that a check of what is offered
- * begun before it is dropped (sidechat.ts, #1347); then the apps are told, as before.
+ * A provider changed (a sign-in or out, or an endpoint or model added or taken away): the side chat's count of changes
+ * moves at once, before the providers are asked anything, so a check begun before the change is dropped
+ * (sidechat.ts, #1347). Then the apps are told.
  */
 async function providersMoved(): Promise<void> {
 	const signal = engineLifetime.signal;
