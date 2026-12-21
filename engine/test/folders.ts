@@ -48,7 +48,7 @@ import {
 	TOO_MANY_PREVIEWS,
 	tooLarge,
 } from "../src/folders.ts";
-import { Projects, projects, wireOfferedFolder } from "../src/projects.ts";
+import { Projects, projects, wireOfferedFolder, wireProjectDeviceStanding } from "../src/projects.ts";
 import { wireReadFolderOffers } from "../src/reach.ts";
 import { scratchRoot } from "../src/scratch.ts";
 import { Agents, Library } from "../src/state.ts";
@@ -1071,18 +1071,30 @@ const sameFolder = (alias: string, path: string) => {
 {
 	// projects.create from a phone (#1464): its folder checked again inside the commit that makes the project, from that
 	// commit's own documents and against what that phone was sent. Here the one conversation that used the folder is
-	// deleted between the first check and the commit.
+	// deleted between the first check and the commit. Whether that phone still stands is asked there too, last, with
+	// nothing read after it and nothing written before it (#1254); devices.ts asks it of real sessions.
 	const folder = join(work, "creating");
 	mkdirSync(folder);
 	const conversations: Record<string, Record<string, unknown>> = { "1": { title: "", createdAt: 0, updatedAt: 10, access: "read" } };
+	const asked: string[] = [];
+	let written: Record<string, unknown> = {};
 	const tx = {
-		doc: async (definition: unknown, id?: number) =>
-			definition === Projects ? { projects: {} }
-			: definition === Agents ? { agents: {} }
-			: definition === Library ? { conversations: { ...conversations } }
-			: { cwd: id === 1 ? folder : null },
+		doc: async (definition: unknown, id?: number) => {
+			asked.push("a document");
+			return definition === Projects ? { projects: written }
+				: definition === Agents ? { agents: {} }
+				: definition === Library ? { conversations: { ...conversations } }
+				: { cwd: id === 1 ? folder : null };
+		},
 		existingDoc: async () => undefined,
 	} as unknown as Tx;
+	let gone: string | undefined;
+	wireProjectDeviceStanding(async (given, client) => {
+		assert.equal(given, tx, "asked in the commit that makes the project");
+		assert.deepEqual(written, {}, "before anything is written");
+		asked.push(`the standing of ${client.device?.id}`);
+		return gone;
+	});
 	// The first check passes, as it did when the folder was offered; the one in the commit is this file's own.
 	wireOfferedFolder(async (value) => value as string, NOT_OFFERED);
 	wireReadFolderOffers((given) => offeredIn(given, standHome));
@@ -1101,13 +1113,29 @@ const sameFolder = (alias: string, path: string) => {
 		}),
 	} as unknown as Engine;
 	const create = projects(host, stand).handlers!["projects.create"]!;
-	const from = (device?: string) => create({ folder }, device === undefined ? {} : { device: { id: device, session: "s" } }).then(() => "made", (error: Error) => error.message);
+	const from = (device?: string, given: string | null = folder) => {
+		asked.length = 0;
+		written = {};
+		return create({ folder: given }, device === undefined ? {} : { device: { id: device, session: "s" } }).then(() => "made", (error: Error) => error.message);
+	};
 	assert.equal(await from("creating phone"), "made", "offered, and sent to that phone");
+	assert.equal(asked.at(-1), "the standing of creating phone", "asked last, with nothing awaited from there to the writes");
+	assert.equal(Object.keys(written).length, 1);
 	assert.equal(await from("another phone"), NOT_OFFERED, "not sent to that phone");
+	const suspended = "This device is suspended. Resume it on the Mac's Devices page.";
+	between = () => void (gone = suspended);
+	for (const given of [folder, null]) {
+		gone = undefined;
+		assert.equal(await from("creating phone", given), suspended, "suspended between the first check and the commit, with a folder or none");
+		assert.deepEqual(written, {}, "and no project written");
+	}
+	assert.equal(await from(), "made", "the Mac's own app is not held to a phone's standing");
+	assert.ok(!asked.some((what) => what.startsWith("the standing")), "nor asked for one");
+	gone = undefined;
 	between = () => void (conversations["1"]!.deleted = true);
 	assert.equal(await from("creating phone"), NOT_OFFERED, "no longer used by the time of the commit");
 	assert.equal(await from(), "made", "the Mac's own app, as before");
-	step("projects.create from a phone checks its folder again in the commit that makes the project: one that stopped being offered after the first check is refused");
+	step("projects.create from a phone checks its folder again in the commit that makes the project: one that stopped being offered after the first check is refused, and so is any project of a phone that no longer stands, asked last and before anything is written; the Mac's own is not asked");
 }
 
 // ---- A real engine
