@@ -5053,7 +5053,7 @@ async function failedPushSettings(fixture: FailedPushFixture, failures: string[]
 				assert.deepEqual(await views(method, "failed"), [[], [], []], `${method} logged failed in none`);
 			}
 		});
-		await checkDeviceCase(failures, "a phone's push settings the Mac's SQLite store fails to keep, through its live session: a switch refused at its commit, then a stop of an activity never followed and one followed on the failed Session, each answered and logged in the save sentence in every view, never as saved and never in SQLite's words or the store's path; memory and the store as they were, and the store's own line once in engine.log", async () => {
+		await checkDeviceCase(failures, "a phone's push settings the Mac's SQLite store fails to keep, through its live session: a switch refused at its commit, then a stop of an activity never followed and one followed on the failed Session, each answered and logged in the save sentence in every view, never as saved and never in SQLite's words or the store's path; memory silenced at once, the store as it was, and the store's own line once in engine.log", async () => {
 			const before = readFileSync(engineLog, "utf8").length;
 			{
 				using db = new DatabaseSync(file);
