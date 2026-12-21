@@ -13,10 +13,12 @@ import {
 	type Credential,
 	createProvider,
 	type CredentialStore,
+	type FetchFunction,
 	getSupportedThinkingLevels,
 	type Model,
 	type MutableModels,
 	type Provider,
+	type ProviderStreams,
 	type SimpleStreamOptions,
 	type ThinkingLevelMap,
 } from "@earendil-works/pi-ai";
@@ -128,6 +130,7 @@ const ENDPOINT_MOVE_NEEDS_KEY = "Enter this endpoint's key again: its address or
 const ENDPOINT_MOVE_UNCHECKED = "pi² could not check whether it keeps a key for this endpoint, so its address and API style were left as they were. Enter its key and save, or try again.";
 const ENDPOINT_API_CHANGED = "This endpoint's API style changed before the request was sent, so nothing was sent. Try again.";
 const ENDPOINT_GONE = "This endpoint is no longer in Settings › Providers. Choose another model.";
+const ENDPOINT_REDIRECTED = "The server sent pi² to another address, which pi² does not follow, so nothing was sent there. Enter the address the server itself answers at on the Mac, in Settings › Providers.";
 const ENDPOINT_SAVE_WAIT_MS = 20_000;
 /** Every id pi² has given an endpoint, since the first version: `custom-` and the slug of its name, with `-2` and on. */
 const ENDPOINT_ID = /^custom-[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -1071,8 +1074,38 @@ export function restoredEndpoints(incoming: string, current: string | undefined)
  */
 type EndpointAuth = (id: string, api: EndpointApi, signal: AbortSignal) => Promise<{ apiKey: string; baseUrl: string }>;
 
+/**
+ * `own` (else the global fetch, as it is when the request is made), following no redirect (#1747): fetch would send the
+ * conversation on, and a key in `x-api-key` with it, to whatever address the server names. Every redirect is refused, one
+ * to the same server too.
+ *
+ * A refusal is answered to the SDK as a response of pi²'s own, not thrown: an SDK takes an error from its fetch for a
+ * dropped connection, which is tried again. The response has none of the server's headers or words, so neither where the
+ * redirect points nor a header asking for a retry gets any further. All else of the request, its signal too, and every
+ * other response are passed on as they are.
+ */
+function refusingRedirects(own: FetchFunction = globalThis.fetch): FetchFunction {
+	return async (input, init) => {
+		const response = await own(input, { ...init, redirect: "manual" });
+		if (response.type !== "opaqueredirect" && (response.status < 300 || response.status >= 400)) return response;
+		// Nobody reads its body, which would hold the connection.
+		void response.body?.cancel().catch(() => {});
+		// Neither an opaque redirect's status, 0, nor 304 can be given to a response with a body.
+		return new Response(ENDPOINT_REDIRECTED, { status: response.status === 0 || response.status === 304 ? 302 : response.status });
+	};
+}
+
+/** An endpoint's API, whose every request goes through `refusingRedirects`. A built-in provider's is left as it is. */
+function endpointApi(api: EndpointApi): ProviderStreams {
+	const streams = { "openai-completions": openAICompletionsApi, "openai-responses": openAIResponsesApi, "anthropic-messages": anthropicMessagesApi }[api]();
+	return {
+		stream: (model, context, options) => streams.stream(model, context, { ...options, fetch: refusingRedirects(options?.fetch) }),
+		streamSimple: (model, context, options) => streams.streamSimple(model, context, { ...options, fetch: refusingRedirects(options?.fetch) }),
+	};
+}
+
 function endpointProvider(config: EndpointConfig, owned: EndpointAuth): Provider {
-	const api = { "openai-completions": openAICompletionsApi, "openai-responses": openAIResponsesApi, "anthropic-messages": anthropicMessagesApi }[config.api]();
+	const api = endpointApi(config.api);
 	const models = config.models.map((m) => {
 		const contextWindow = endpointTokens(m.contextWindow) ?? ENDPOINT_CONTEXT;
 		const reasoning = m.reasoning === true;
