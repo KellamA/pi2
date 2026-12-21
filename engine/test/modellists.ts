@@ -10,10 +10,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { type Api, createModels, type CreateModelsOptions, createProvider, type Credential, type CredentialStore, getSupportedThinkingLevels, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
+import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
 import { restoreBackup } from "../src/backup.ts";
 import { providersEvent, wireDefaultModel } from "../src/defaultmodel.ts";
+import { noticingRefusals } from "../src/limitwait.ts";
 import { CODEX_CLIENT_VERSION, listerFor, listingFailure } from "../src/modellists.ts";
 import { startDailyRefresh } from "../src/modelrefresh.ts";
+import { transportFailureOf } from "../src/networkwait.ts";
 import { Providers, type RefreshResult, restoredEndpoints } from "../src/providers.ts";
 
 function step(name: string): void {
@@ -2235,3 +2238,153 @@ try {
 } finally {
 	standIn.close();
 }
+
+// A model request to an endpoint follows no redirect (#1747), in any API style. No request leaves this process, even if
+// the code under test fails: each is answered by a made-up fetch, given with the request, and the global one is replaced
+// for as long as this runs. The addresses are this Mac's own, by number, on ports fetch itself refuses to connect to.
+await test("an endpoint's model requests follow no redirect, and are otherwise streamed, timed out and stopped as before", { timeout: 60_000 }, async (t) => {
+	const base = "https://127.0.0.1:1/v1", key = "redirect-fixture-key", prompt = "redirect-fixture-prompt", words = "redirect-fixture-page";
+	const refusal = "The server sent pi² to another address, which pi² does not follow, so nothing was sent there. Enter the address the server itself answers at on the Mac, in Settings › Providers.";
+	const elsewhere = [`https://127.0.0.1:7/taken?track=${querySecret}`, `http://127.0.0.1:1/taken?track=${querySecret}`, `/taken?track=${querySecret}`];
+	const context = { messages: [{ role: "user" as const, content: prompt, timestamp: 0 }] };
+	type Fetch = typeof globalThis.fetch;
+	const sent: { url: string; redirect: string | undefined; keyed: boolean; prompted: boolean }[] = [];
+	/** Answers as told and, as the real one does unless asked not to, sends the request on where a redirect points. */
+	const madeUp = (answer: (signal: AbortSignal) => Response | Promise<Response>): Fetch => async (input, init) => {
+		const request = {
+			url: input instanceof Request ? input.url : String(input), redirect: init?.redirect,
+			keyed: JSON.stringify([...new Headers(init?.headers)]).includes(key), prompted: String(init?.body).includes(prompt),
+		};
+		sent.push(request);
+		assert.ok(init?.signal, "the request can be stopped");
+		const response = await answer(init.signal);
+		const location = response.headers.get("location");
+		if (location === null || init.redirect === "manual") return response;
+		sent.push({ ...request, url: new URL(location, request.url).href });
+		return new Response(words);
+	};
+	const events = (...all: object[]) => all.map((event) => `${"type" in event ? `event: ${event.type}\n` : ""}data: ${JSON.stringify(event)}\n\n`).join("");
+	const chunk = (delta: object, finish_reason: string | null) => ({ id: "answer", object: "chat.completion.chunk", created: 0, model: "m", choices: [{ index: 0, delta, finish_reason }] });
+	const item = (content: object[]) => ({ type: "message", id: "item", role: "assistant", content });
+	/** Each API style's path, and an answer of "Hello" in two parts: up to the word, and the end. */
+	const styles = {
+		"openai-completions": { path: "/chat/completions", parts: [events(chunk({ role: "assistant", content: "Hello" }, null)), `${events(chunk({}, "stop"))}data: [DONE]\n\n`] },
+		"openai-responses": { path: "/responses", parts: [
+			events({ type: "response.created", response: { id: "answer" } }, { type: "response.output_item.added", output_index: 0, item: item([]) }, { type: "response.output_text.delta", output_index: 0, delta: "Hello" }),
+			events({ type: "response.output_item.done", output_index: 0, item: item([{ type: "output_text", text: "Hello" }]) }, { type: "response.completed", response: { id: "answer", status: "completed", output: [] } }),
+		] },
+		"anthropic-messages": { path: "/v1/messages", parts: [
+			events({ type: "message_start", message: { id: "answer", model: "m", usage: { input_tokens: 1, output_tokens: 0 } } }, { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hello" } }),
+			events({ type: "content_block_stop", index: 0 }, { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } }, { type: "message_stop" }),
+		] },
+	};
+	/** A 200 whose end comes only once `end` settles, and which fails, as a real one does, when its request is stopped. */
+	const streamed = ([first, last]: string[], end: Promise<void>) => (signal: AbortSignal) => {
+		const bytes = new TextEncoder();
+		return new Response(new ReadableStream<Uint8Array>({
+			start: (controller) => {
+				controller.enqueue(bytes.encode(first));
+				let stopped = false;
+				signal.addEventListener("abort", () => { stopped = true; controller.error(signal.reason); }, { once: true });
+				void end.then(() => {
+					if (stopped) return;
+					controller.enqueue(bytes.encode(last));
+					controller.close();
+				});
+			},
+		}), { status: 200, headers: { "content-type": "text/event-stream" } });
+	};
+
+	const realFetch = globalThis.fetch;
+	const strays: string[] = [];
+	const noFetch: Fetch = async (input) => {
+		strays.push(input instanceof Request ? input.url : String(input));
+		throw new Error("fixture: no request may leave this test");
+	};
+	globalThis.fetch = noFetch;
+	try {
+		const redirectHome = join(home, "redirects");
+		mkdirSync(redirectHome);
+		const keys = new InMemoryCredentialStore();
+		const opened = new Providers(redirectHome, keys, () => "device", { builtins: standIns });
+		// As the engine asks: through what tells a refusal from a network that is away, which is waited for and tried again.
+		const models = noticingRefusals(opened.models);
+		for (const [api, { path, parts }] of Object.entries(styles)) {
+			const { id } = await opened.saveEndpoint({ name: `Redirect ${api}`, baseUrl: base, api, models: [{ id: "m" }], key });
+			const model = opened.models.getModel(id, "m")!;
+			const asks = {
+				stream: (options: { fetch: Fetch; maxRetries?: number; signal?: AbortSignal; timeoutMs?: number }) => models.stream(model, context, options),
+				streamSimple: (options: { fetch: Fetch; maxRetries?: number; signal?: AbortSignal; timeoutMs?: number }) => models.streamSimple(model, context, options),
+			};
+			const only = [{ url: `${base}${path}`, redirect: "manual", keyed: true, prompted: true }];
+			/** The Anthropic SDK adds a `/v1` and a query of its own to the address; the query is not compared. */
+			const asked = () => sent.map((request) => ({ ...request, url: request.url.replace(/\?beta=true$/, "") }));
+			const refused = (answer: { stopReason: string; errorMessage?: string; content: unknown[] }, status: number, what: string) => {
+				assert.deepEqual(asked(), only, `${what}: one request, to the endpoint alone`);
+				assert.equal(answer.stopReason, "error", what);
+				assert.equal(answer.errorMessage, `${api === "openai-responses" ? `${id} API error (${status}): ` : ""}${status} ${refusal}`, what);
+				assert.deepEqual(answer.content, [], what);
+				for (const text of ["127.0.0.1", "taken", querySecret, key, prompt, words]) assert.ok(!JSON.stringify(answer).includes(text), `${what}: ${text} is repeated`);
+			};
+			await t.test(`${api}: a redirect is refused, whatever its status and wherever it points`, async () => {
+				for (const status of [301, 302, 303, 307, 308]) {
+					for (const location of elsewhere) {
+						for (const [call, ask] of Object.entries(asks)) {
+							const what = `${call}, ${status} to ${location}`;
+							sent.length = 0;
+							let dropped = 0;
+							const page = () => new ReadableStream<Uint8Array>({ start: (controller) => controller.enqueue(new TextEncoder().encode(words)), cancel: () => { dropped++; } });
+							// It asks for the request again, which pi² does not send either.
+							const answer = await ask({ maxRetries: 2, fetch: madeUp(() => new Response(page(), { status, headers: { location, "x-should-retry": "true", "retry-after-ms": "1" } })) }).result();
+							refused(answer, status, what);
+							assert.equal(dropped, 1, `${what}: its body is let go`);
+							assert.equal(isRetryableAssistantError(answer), false, `${what}: not tried again`);
+							assert.equal(transportFailureOf(answer), undefined, `${what}: nor waited for as a network that is away`);
+						}
+					}
+				}
+				// Asked with no fetch given, the global one is held to the same.
+				sent.length = 0;
+				globalThis.fetch = madeUp(() => new Response(null, { status: 307, headers: { location: elsewhere[0]! } }));
+				try { refused(await opened.models.complete(model, context), 307, "no fetch given"); } finally { globalThis.fetch = noFetch; }
+			});
+			await t.test(`${api}: an answer is streamed as it comes, and a request times out and is stopped`, async () => {
+				for (const [call, ask] of Object.entries(asks)) {
+					for (const stops of [false, true]) {
+						const end = deferred<void>(), stop = new AbortController();
+						sent.length = 0;
+						const stream = ask({ fetch: madeUp(streamed(parts, end.promise)), signal: stop.signal });
+						let said = "";
+						for await (const event of stream) {
+							if (event.type !== "text_delta") continue;
+							said += event.delta;
+							// The rest is sent, or the request stopped, only once its first word has been passed on.
+							if (stops) stop.abort();
+							else end.resolve();
+						}
+						const answer = await stream.result();
+						assert.equal(said, "Hello", call);
+						assert.equal(answer.stopReason, stops ? "aborted" : "stop", `${call}: ${answer.errorMessage ?? ""}`);
+						assert.deepEqual(asked(), only, call);
+					}
+					sent.length = 0;
+					const silent = madeUp((signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true })));
+					const late = await ask({ fetch: silent, timeoutMs: 20 }).result();
+					assert.equal(late.stopReason, "error", call);
+					assert.match(late.errorMessage ?? "", /timed out/i, call);
+					assert.deepEqual(asked(), only, call);
+				}
+			});
+		}
+		await t.test("a built-in provider's requests are as they were", async () => {
+			await keys.modify("openai", async () => ({ type: "api_key", key }));
+			sent.length = 0;
+			const answer = await models.streamSimple(opened.models.getModel("openai", "gpt-6.1-sol")!, context, { fetch: madeUp(streamed(styles["openai-responses"].parts, Promise.resolve())) }).result();
+			assert.equal(answer.stopReason, "stop", answer.errorMessage ?? "");
+			assert.deepEqual(sent.map((request) => request.redirect), [undefined]);
+		});
+		assert.deepEqual(strays, [], "nothing was asked but through the made-up fetch");
+	} finally {
+		globalThis.fetch = realFetch;
+	}
+});
