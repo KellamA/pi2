@@ -650,6 +650,17 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	step("a fork of a managed conversation, which has its folder and no record, lends none by a way through the worktrees (another name, a chain of links, a link out), nor does one into a moved worktree or one too long to tell; the same folder by an ordinary way is offered until that way passes through a worktree, kept answer included; a damaged record lets no conversation lend");
 }
 
+// The other absolute names macOS gives a folder that realpath keeps as given (#1733), and whether `alias` is one here.
+const prefixes = ["/System/Volumes/Data", "/.nofollow"];
+const sameFolder = (alias: string, path: string) => {
+	try {
+		const [a, b] = [statSync(alias, { bigint: true }), statSync(path, { bigint: true })];
+		return a.dev === b.dev && a.ino === b.ino && realpathSync.native(alias) !== realpathSync.native(path);
+	} catch {
+		return false;
+	}
+};
+
 {
 	// macOS gives every folder on the data volume a second absolute name under /System/Volumes/Data, and every folder one
 	// under /.nofollow, and realpath keeps either name as given (#1733, a review of #1254). So pi²'s folders are told by
@@ -668,14 +679,6 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	mkdirSync(join(neighbour, basename(standHome)));
 	symlinkSync(standHome, join(neighbour, "to-data"));
 	symlinkSync(join(base, "loop"), join(base, "loop"));
-	const sameFolder = (alias: string, path: string) => {
-		try {
-			const [a, b] = [statSync(alias, { bigint: true }), statSync(path, { bigint: true })];
-			return a.dev === b.dev && a.ino === b.ino && realpathSync.native(alias) !== realpathSync.native(path);
-		} catch {
-			return false;
-		}
-	};
 	const meta = (updatedAt: number) => ({ title: "", createdAt: 0, updatedAt, access: "read" });
 	let conversations: Record<string, unknown> = {};
 	let cwds: Record<string, string> = {};
@@ -723,7 +726,6 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	cwds = { "1": neighbour, "2": join(base, "hop", "out"), "3": standHome };
 	await both([neighbour, outsideFolder, third], "ordinary names");
 
-	const prefixes = ["/System/Volumes/Data", "/.nofollow"];
 	let tried = 0;
 	for (const prefix of prefixes) {
 		if (!sameFolder(`${prefix}${base}`, base)) {
@@ -815,6 +817,103 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	await both([neighbour, third], "the record readable again");
 	step(
 		`pi²'s folders under another absolute name (${tried} of ${prefixes.length} tried here; see any skip above) are told by device and inode: the data folder, a scratch folder, one holding them, a way through a worktree, the kept answer and a phone's project too; the neighbour is offered by either name, and a worktree whose identity cannot be read lets nothing lend`,
+	);
+}
+
+{
+	// files.preview under those names (#1254): the file's real path keeps the name it was reached by, so pi²'s data folder
+	// and scratch folders are told by identity on the file's way. The worktree pi² made for a conversation is its folder
+	// and its sub-chat's by either name, and no other conversation's; an ordinary neighbour, a folder in it named as the data
+	// folder among them, is shown by either name, a link from it to the data folder is a link out, and a file swapped for a
+	// link between the check and the read is refused. The neighbour and the worktree are repositories, so that /.nofollow's dot is no matter.
+	// A name this Mac does not give is skipped, and said so. All in this test's own temporary folders.
+	const base = join(work, "preview-aliases");
+	const neighbour = join(base, "neighbour");
+	mkdirSync(join(neighbour, basename(standHome)), { recursive: true });
+	git(neighbour, "init", "-q", "-b", "main");
+	writeFileSync(join(neighbour, "notes.md"), "a neighbour's notes\n");
+	writeFileSync(join(neighbour, basename(standHome), "notes.md"), "named as the data folder\n");
+	symlinkSync(standHome, join(neighbour, "to-data"));
+	const settings = '{"command":"server --token t0p"}\n';
+	writeFileSync(join(standHome, "settings.json"), settings);
+	mkdirSync(join(standScratch, "7"), { recursive: true });
+	writeFileSync(join(standScratch, "7", "notes.md"), "a scratch file\n");
+	const realScratch = realpathSync(standScratch);
+	const worktree = join(standHome, "worktrees", "repo-6", "branch");
+	mkdirSync(worktree, { recursive: true });
+	// A checkout, as a worktree pi² makes is.
+	git(worktree, "init", "-q", "-b", "main");
+	writeFileSync(join(worktree, "notes.md"), "in its worktree\n");
+	const meta = (extra: Record<string, unknown> = {}) => ({ title: "", createdAt: 0, updatedAt: 0, access: "read", ...extra });
+	let cwd = "";
+	let link = "";
+	const stand = {
+		home: standHome,
+		library: () => ({ conversations: { "1": meta(), "2": meta({ parent: 1 }), "3": meta() } }),
+		context: () => ({}),
+		harness: () => ({
+			snapshot: async (doc: unknown) => (doc === AgentDoc ? { cwd } : { conversations: { "1": { path: worktree } } }),
+			conversation: async () => ({
+				entries: async () => ({ items: [{ id: 1, kind: "message", model: [{ role: "assistant", content: [{ type: "text", text: `[l](<${link}>)` }] }] }] }),
+			}),
+		}),
+	} as unknown as Engine;
+	// Conversation 1 owns the worktree, 2 is its sub-chat, 3 is another.
+	const preview = (folder: string, path: string, id = 3, between?: () => Promise<void>) => {
+		cwd = folder;
+		link = path;
+		return previewFile({ id, path }, stand, between).then((shown) => shown.text, (error: Error) => error.message);
+	};
+	const scratchFile = `${basename(realScratch)}/7/notes.md`;
+	const seen = async (alias: (path: string) => string, name: string) => {
+		assert.equal(await preview(alias(work), "stand-home/settings.json"), IN_PI2, `${name}: the data folder's file, from a folder holding it`);
+		assert.equal(await preview(alias(standHome), "settings.json"), IN_PI2, `${name}: from the data folder`);
+		assert.equal(await preview(alias(dirname(realScratch)), scratchFile), IN_PI2, `${name}: a scratch file, from the folder holding the scratch folders`);
+		assert.equal(await preview(alias(join(realScratch, "7")), "notes.md"), IN_PI2, `${name}: from a scratch folder`);
+		assert.equal(await preview(alias(join(standHome, "worktrees")), "repo-6/branch/notes.md", 1), IN_PI2, `${name}: the folder holding the worktrees`);
+		assert.equal(await preview(alias(worktree), "notes.md", 1), "in its worktree\n", `${name}: its own worktree`);
+		assert.equal(await preview(alias(worktree), "notes.md", 2), "in its worktree\n", `${name}: its sub-chat's`);
+		assert.equal(await preview(alias(worktree), "notes.md", 3), IN_PI2, `${name}: not another conversation's`);
+		assert.equal(await preview(alias(neighbour), "notes.md"), "a neighbour's notes\n", `${name}: the neighbour`);
+		assert.equal(await preview(alias(neighbour), `${basename(standHome)}/notes.md`), "named as the data folder\n", `${name}: a folder named as the data folder`);
+		// Under /.nofollow no link is followed, so the way ends nowhere.
+		const out = await preview(alias(neighbour), "to-data/settings.json");
+		assert.ok(out === OUTSIDE || (name.includes("/.nofollow") && out === MISSING), `${name}: a link to the data folder: ${out}`);
+		const swapped = join(neighbour, "swapped.md");
+		writeFileSync(swapped, "before the swap\n");
+		const swap = async () => {
+			rmSync(swapped);
+			symlinkSync(join(standHome, "settings.json"), swapped);
+		};
+		assert.equal(await preview(alias(neighbour), "swapped.md", 3, swap), CHANGED, `${name}: a file swapped for a link into the data folder`);
+		rmSync(swapped);
+	};
+	await seen((path) => path, "by its ordinary name");
+	let tried = 0;
+	for (const prefix of prefixes) {
+		if (!sameFolder(`${prefix}${base}`, base)) {
+			console.log(`skip this Mac gives its folders no second name under ${prefix}, so files.preview is not tried by it`);
+			continue;
+		}
+		tried++;
+		await seen((path) => `${prefix}${path}`, `under ${prefix}`);
+		const upper = `${prefix}${standHome}`.toUpperCase();
+		if (sameFolder(upper, standHome)) assert.equal(await preview(upper, "settings.json"), IN_PI2, `the data folder in capitals under ${prefix}`);
+		else console.log(`skip names here are told apart by case, so the data folder in capitals under ${prefix} is not tried for files.preview`);
+	}
+	const data = statSync(standHome, { bigint: true });
+	const byNumber = `/.vol/${data.dev}/${data.ino}`;
+	let numbered = false;
+	try {
+		const found = statSync(byNumber, { bigint: true });
+		numbered = found.dev === data.dev && found.ino === data.ino;
+	} catch {
+		// No /.vol here.
+	}
+	if (numbered) assert.notEqual(await preview(byNumber, "settings.json"), settings, "the data folder by its number under /.vol");
+	else console.log("skip this Mac names no folder by its number under /.vol, so files.preview is not tried by it");
+	step(
+		`files.preview under another absolute name (${tried} of ${prefixes.length} tried here; see any skip above): pi²'s data and scratch files are refused by identity from any folder; a conversation's own worktree is its folder and its sub-chat's, no other's; a neighbour is shown, a link from it is a link out, and a swap for a link is refused`,
 	);
 }
 

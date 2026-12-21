@@ -42,9 +42,11 @@
 // code, as the conversation's page draws a file link: markdown.js, `fileTarget`); by its text, and then once links are
 // followed, the file is under the folder; it is not inside a `.git`, nor in pi²'s data folder or a scratch folder (but
 // the worktree pi² made for this very conversation, or for the one a sub-chat works for, is its folder: not any other
-// in the data folder, #902); it is a regular file; git does not ignore it, and, in a folder that is no git repository,
-// no name on its path begins with a dot (`.env`, `.ssh/…`), the conversation's folder's own path included (a
-// conversation working in `~/.ssh` is shown none of it, #902); it has no other name (a hard link could make a file
+// in the data folder, #902), by its path, or by identity on the disk (device and inode) under another absolute name
+// macOS gives a folder that realpath keeps as given (`/System/Volumes/Data/…`, `/.nofollow/…`, #1254), a folder on its
+// way whose identity cannot be read counting as one of them; it is a regular file; git does not ignore it, and, in a
+// folder that is no git repository, no name on its path begins with a dot (`.env`, `.ssh/…`), the conversation's
+// folder's own path included (a conversation working in `~/.ssh` is shown none of it, #902); it has no other name (a hard link could make a file
 // from anywhere on the volume look as if it were in the folder); it is at
 // most 256 KB; and it is UTF-8 text with no NUL. No refusal's words hold a path. The check and the read are of the same file: it is opened with no link followed anywhere
 // on its path (O_NOFOLLOW_ANY on macOS; on Linux the opened descriptor's own path is read back), without waiting on a
@@ -332,6 +334,24 @@ function identity(path: string): string | null | undefined {
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		return code === "ENOENT" || code === "ENOTDIR" ? undefined : null;
+	}
+}
+
+/**
+ * The identities of `path` (a real path) and of each folder on its way up to `/`, each read with no link followed; null
+ * when one cannot be read. One of pi²'s folders holds it, by whatever name macOS gives the way (`/System/Volumes/Data/…`,
+ * `/.nofollow/…`, another case), only if that folder's identity is among them (files.preview, #1254). A few system calls.
+ */
+function heldIn(path: string): Set<string> | null {
+	const found = new Set<string>();
+	for (let at = path; ; at = dirname(at)) {
+		try {
+			const info = lstatSync(at, { bigint: true });
+			found.add(`${info.dev}:${info.ino}`);
+		} catch {
+			return null;
+		}
+		if (dirname(at) === at) return found;
 	}
 }
 
@@ -692,16 +712,21 @@ async function linkedFiles(engine: Engine, id: number, conv: Conversation, folde
 
 /**
  * Whether `folder` (a real path) is in the worktree pi² made for conversation `id`, or, for a sub-chat, for the
- * conversation it works for, whose folder it joins: by pi²'s record of each, never by where the folder is (#902).
+ * conversation it works for, whose folder it joins: by pi²'s record of each, never by where the folder is (#902). In it by
+ * its text, or by identity under another name macOS gives it (`/System/Volumes/Data/…`, #1254): the worktree is then
+ * one of the folders on `folder`'s way.
  */
 async function inOwnWorktree(engine: Engine, id: number, folder: string, data: string): Promise<boolean> {
 	const conversations = engine.library().conversations;
 	const made = await allWorktrees(engine.harness(), engine.context());
+	const way = heldIn(folder);
 	let at: number | undefined = id;
 	for (let hops = 0; at !== undefined && hops < 16; hops++) {
 		const worktree = made[String(at)];
 		const path = typeof worktree?.path === "string" ? real(worktree.path) : null;
-		if (path !== null && path.startsWith(`${data}/worktrees/`) && within(folder, path)) return true;
+		const known = path === null ? null : identity(path);
+		const inIt = path !== null && (within(folder, path) || (typeof known === "string" && way?.has(known) === true));
+		if (path !== null && path.startsWith(`${data}/worktrees/`) && inIt) return true;
 		at = conversations[String(at)]?.parent;
 	}
 	return false;
@@ -741,9 +766,17 @@ export async function previewFile(params: Record<string, unknown>, engine: Engin
 	if (relative.split("/").includes(".git")) throw new Error(IN_GIT);
 	// pi²'s data folder (its settings, endpoints and MCP servers' command lines, 5.7) and the scratch folders, but for the
 	// conversation's own worktree there, which is its folder: never another conversation's, nor a folder holding several.
+	// By text, and by identity (#1254), since realpath keeps another absolute name macOS gives a folder as it was given
+	// (`/System/Volumes/Data/…`, `/.nofollow/…`): one of them is in the file's way by any name. Where the identity of one
+	// of them that is there, or of a folder on the file's way, cannot be read, the file counts as in them.
 	const data = real(engine.home) ?? engine.home;
 	const pi2Own = [data, real(scratchRoot(engine.home)) ?? scratchRoot(engine.home)];
-	if (pi2Own.some((own) => within(file, own)) && !(await inOwnWorktree(engine, id as number, realFolder, data))) throw new Error(IN_PI2);
+	const way = heldIn(file);
+	const inPi2 = pi2Own.some((own) => {
+		const known = identity(own);
+		return within(file, own) || known === null || way === null || (known !== undefined && way.has(known));
+	});
+	if (inPi2 && !(await inOwnWorktree(engine, id as number, realFolder, data))) throw new Error(IN_PI2);
 	const checked = lstatSync(file, { bigint: true });
 	if (!checked.isFile()) throw new Error(NOT_A_FILE);
 	// git before the size and the other name, so that nothing is said of a file git ignores.
