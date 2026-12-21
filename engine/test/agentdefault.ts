@@ -20,9 +20,10 @@ const home = mkdtempSync(join(tmpdir(), "pi2-agentdefault-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-agentdefault-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-agentdefault-${process.pid}`);
-// The engine's whole environment, named here rather than inherited: no key, token or setting of the shell that ran the
-// test reaches it, so its only sign-ins are the test service's (none) and its only models the scripted demo ones. HOME is
-// the real one, which `homedir()` and the Keychain's `security` take anyway; PATH the system's own; no login shell.
+// The engine's whole environment, named here rather than inherited: no key, token, proxy, Node option or other setting of
+// the shell that ran the test reaches it, so its only sign-ins are the test service's (none) and its only models the
+// scripted demo ones. HOME is the real one, which `homedir()` and the Keychain's `security` take anyway, and through which
+// the test Keychain service is found; PATH the system's own; no login shell.
 // A second demo model to choose; this client stands for the app, whose requests these are (#513).
 const env: NodeJS.ProcessEnv = {
 	HOME: process.env.HOME,
@@ -38,11 +39,60 @@ const env: NodeJS.ProcessEnv = {
 	PI2_APP_BUNDLE: standInApp(),
 };
 
+// Nothing here may reach a real provider (#1738, #1751): the models added by hand below are saved for OpenAI, signed out
+// here, and a change to how models are built or routed could send them there. Each engine, at its first start and every
+// restart, refuses in its own process every connection that is not to 127.0.0.1 or a Unix socket: at the socket, below
+// fetch, the HTTP clients and TLS, so a redirect is refused too, and before any name is looked up. Each refusal is written
+// down in a folder of the test's own, so the test fails naming where, even when the engine catches it and carries on.
+const barrierFolder = mkdtempSync(join(tmpdir(), "pi2-agentdefault-barrier-"));
+const refusedLog = join(barrierFolder, "refused.log");
+const barrier = `import fs from "node:fs";
+import net from "node:net";
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...args) {
+	const first = args[0];
+	const options = Array.isArray(first) ? first[0]
+		: first !== null && typeof first === "object" ? first
+		: typeof first === "string" && !/^\\d+$/.test(first) ? { path: first }
+		: { port: first, host: typeof args[1] === "string" ? args[1] : undefined };
+	if (typeof options?.path === "string" && options.path !== "") return connect.apply(this, args);
+	const host = typeof options?.host === "string" && options.host !== "" ? options.host : "localhost";
+	if (host === "127.0.0.1") return connect.apply(this, args);
+	const where = host + ":" + String(options?.port);
+	fs.appendFileSync(${JSON.stringify(refusedLog)}, where + "\\n");
+	process.stderr.write("agentdefault.ts: refused a connection off loopback, to " + where + "\\n");
+	const error = Object.assign(new Error("agentdefault.ts refused a connection off loopback, to " + where), { code: "ECONNREFUSED" });
+	process.nextTick(() => this.destroy(error));
+	return this;
+};`;
+
+/** Where the barrier refused a connection off loopback, in every engine of this test so far. */
+function refusedOffLoopback(): string[] {
+	try {
+		return readFileSync(refusedLog, "utf8").split("\n").filter((line) => line !== "");
+	} catch {
+		return [];
+	}
+}
+
+function assertStayedOnLoopback(when: string): void {
+	assert.deepEqual(refusedOffLoopback(), [], `${when}, an engine tried to connect off loopback (refused by the test's barrier). Nothing in this test may reach a real provider: check where models are now sent.`);
+}
+
 let engine: ChildProcess | undefined;
+// Before the folders are removed below: a refusal anywhere fails the run, after an assertion failed or a refusal was
+// swallowed on the way to one too.
+process.prependListener("exit", () => {
+	const refused = refusedOffLoopback();
+	if (refused.length === 0) return;
+	process.stderr.write(`agentdefault.ts: refused connections off loopback, to ${refused.join(", ")}. Nothing in this test may reach a real provider: check where models are now sent.\n`);
+	process.exitCode = 1;
+});
 process.on("exit", () => {
 	if (engine !== undefined && engine.exitCode === null && engine.signalCode === null) engine.kill("SIGKILL");
 	rmSync(home, { recursive: true, force: true });
 	rmSync(work, { recursive: true, force: true });
+	rmSync(barrierFolder, { recursive: true, force: true });
 	try {
 		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE], { stdio: "ignore" });
 	} catch {
@@ -97,7 +147,7 @@ class Client extends EngineClient {
 }
 
 const sameRef = (a: Ref | null | undefined, b: Ref | null | undefined) => a?.provider === b?.provider && a?.modelId === b?.modelId;
-const start = () => spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "inherit"] });
+const start = () => spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(barrier)}`, main], { env, stdio: ["ignore", "ignore", "inherit"] });
 engine = start();
 let client = await Client.connect(engine, home);
 try {
@@ -466,6 +516,7 @@ try {
 	// Switched off in Models…, it is passed by as any model switched off is; so is the one OpenAI is signed out of.
 	assert.deepEqual({ ...client.agentDefault, event: undefined }, { event: undefined, model: held, thinkingLevel: null, using: demo, fellBack: true });
 	assert.deepEqual((await client.startWith(byHand)).model, demo);
+	assertStayedOnLoopback("With a model added by hand to OpenAI switched off");
 	step("a default added by hand that pi² cannot set up is passed by when switched off, and so is one it can set up whose provider is signed out");
 
 	await restart({ hiddenModels: hiddenBefore });
@@ -491,6 +542,7 @@ try {
 		const seen = await second.until("the other client's state", () => second.conversations.get(onHeld.id)?.state);
 		assert.deepEqual([seen.failure?.reason, seen.failure?.detail, seen.agent.model], ["no_model", words, held], "the other client is told the same");
 		assert.equal(readFileSync(settingsFile, "utf8"), settingsHeld, "nothing the person chose is rewritten");
+		assertStayedOnLoopback("With a model added by hand to OpenAI held");
 		step("a default and a chat's model added by hand that pi² cannot set up are held: a message ends with no request and no other model, and both clients are told so");
 
 		// Another model chosen for the conversation: Continue runs on it.
@@ -510,6 +562,8 @@ try {
 	} finally {
 		second.close();
 	}
+	assertStayedOnLoopback("Through every start and restart");
+	step("no engine, at any start or restart, tried to connect off loopback");
 } finally {
 	client.close();
 	await stop(engine);

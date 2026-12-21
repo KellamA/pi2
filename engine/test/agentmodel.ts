@@ -22,17 +22,63 @@ const main = join(import.meta.dirname, "..", "src", "main.ts");
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-agentmodel-${process.pid}`);
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 const summaryGate = join(scratch, "summary");
-const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_LOGIN_SHELL: "off", PI2_DEMO_TEXT_MODEL: "1",
-	PI2_DEMO_COMPACTION_GATE: summaryGate, PI2_APP_BUNDLE: standInApp() };
+// The engine is given only these of this process's variables, by name, as in addedmodels.ts: no provider's key or sign-in,
+// no proxy, no Node options, nothing else that could change where or how it connects. HOME stays this Mac's: the test
+// Keychain service is found through it.
+const KEPT = ["PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "PI2_RUN"];
+const env: NodeJS.ProcessEnv = { ...Object.fromEntries(KEPT.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]])),
+	PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_LOGIN_SHELL: "off", PI2_DEMO_TEXT_MODEL: "1",
+	PI2_DEMO_TOKENS_PER_SECOND: process.env.PI2_DEMO_TOKENS_PER_SECOND, PI2_DEMO_COMPACTION_GATE: summaryGate, PI2_APP_BUNDLE: standInApp() };
+
+// Nothing here may reach a real provider (#1738, #1751): a model below is added by hand to OpenAI, signed out here, and a
+// change to how models are built or routed could send it there. Each engine, at its first start and its restart, refuses
+// in its own process every connection that is not to 127.0.0.1 or a Unix socket: at the socket, below fetch, the HTTP
+// clients and TLS, so a redirect is refused too, and before any name is looked up. It says where on its standard error,
+// which is this test's, and leaves a mark in a folder of the test's own, so the test fails even when the engine catches
+// the refusal and carries on.
+const barrierFolder = mkdtempSync(join(tmpdir(), "pi2-agentmodel-barrier-"));
+const refusedMark = join(barrierFolder, "refused.log");
+const barrier = `import fs from "node:fs";
+import net from "node:net";
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...args) {
+	const first = args[0];
+	const options = Array.isArray(first) ? first[0]
+		: first !== null && typeof first === "object" ? first
+		: typeof first === "string" && !/^\\d+$/.test(first) ? { path: first }
+		: { port: first, host: typeof args[1] === "string" ? args[1] : undefined };
+	if (typeof options?.path === "string" && options.path !== "") return connect.apply(this, args);
+	const host = typeof options?.host === "string" && options.host !== "" ? options.host : "localhost";
+	if (host === "127.0.0.1") return connect.apply(this, args);
+	const where = host + ":" + String(options?.port);
+	fs.appendFileSync(${JSON.stringify(refusedMark)}, where + "\\n");
+	process.stderr.write("agentmodel.ts: refused a connection off loopback, to " + where + "\\n");
+	const error = Object.assign(new Error("agentmodel.ts refused a connection off loopback, to " + where), { code: "ECONNREFUSED" });
+	process.nextTick(() => this.destroy(error));
+	return this;
+};`;
+const start = () => spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(barrier)}`, main], { env, stdio: ["ignore", "ignore", "inherit"] });
+
+function assertStayedOnLoopback(when: string): void {
+	assert.ok(!existsSync(refusedMark), `${when}, an engine tried to connect off loopback (refused by the test's barrier, which named where above). Nothing in this test may reach a real provider: check where models are now sent.`);
+}
 
 /** Lets every command still waiting go, so that none outlives the test. */
 const all = join(scratch, "all-gates");
 let engine: ChildProcess | undefined;
+// Before the folders are removed below: a refusal anywhere fails the run, after an assertion failed or a refusal was
+// swallowed on the way to one too.
+process.prependListener("exit", () => {
+	if (!existsSync(refusedMark)) return;
+	process.stderr.write("agentmodel.ts: an engine tried to connect off loopback, where the lines above say. Nothing in this test may reach a real provider: check where models are now sent.\n");
+	process.exitCode = 1;
+});
 process.on("exit", () => {
 	writeFileSync(all, "");
 	if (engine !== undefined && engine.exitCode === null && engine.signalCode === null) engine.kill("SIGKILL");
 	rmSync(home, { recursive: true, force: true });
 	rmSync(scratch, { recursive: true, force: true });
+	rmSync(barrierFolder, { recursive: true, force: true });
 	try {
 		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE], { stdio: "ignore" });
 	} catch {
@@ -120,7 +166,7 @@ const added: Ref = { provider: "openai", modelId: "gpt-held-1751" };
 writeFileSync(join(home, "added-models.json"), JSON.stringify({ openai: [{ id: added.modelId, name: added.modelId, basedOn: "a-model-the-library-dropped",
 	contextWindow: 100_000, maxTokens: 4096, vision: false, thinkingLevels: [], addedAt: 1, model: { id: added.modelId, api: "an-api-no-model-of-openai-speaks" } }] }));
 
-engine = spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "inherit"] });
+engine = start();
 let c = await Client.connect(engine, home);
 try {
 	await c.until("first events", () => c.events.providers && c.events.agents && c.events.projects);
@@ -188,7 +234,7 @@ try {
 	await c.setModel(builder, text, "low");
 	c.close();
 	await stop(engine);
-	engine = spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "inherit"] });
+	engine = start();
 	c = await Client.connect(engine, home);
 	for (const id of [busy, orchestrator, plain, chat]) await c.open(id);
 	assert.equal((await queuedStatus()).status, "queued", "the same input is queued after restart");
@@ -260,6 +306,7 @@ try {
 		assert.equal(asked(), askedBefore, "no request reached any other model");
 	}
 	assert.ok(same(c.agent(builder).model, added) && same(c.agent(orchestratorId).model, added), "the agents keep their choice");
+	assertStayedOnLoopback("With a project agent's model added by hand to OpenAI held");
 	step("a project agent's model added by hand that pi² cannot set up is held: a new conversation starts on it, and a worker's and an orchestrator's message end with no request");
 
 	// Each agent given the endpoint's model on purpose: the next message runs on it.
@@ -298,6 +345,8 @@ try {
 	assert.deepEqual(c.events.providers.defaultModel, defaultBefore, "the choice is not remembered as the default for agents");
 	assert.ok(same(c.agent(waiter).model, standInModel), "nor does it change the agent");
 	step("a model chosen with Carry on with… holds for that run, and the next message runs on the agent's model");
+	assertStayedOnLoopback("Through both starts");
+	step("no engine, at its start or restart, tried to connect off loopback");
 } finally {
 	c.close();
 	await stop(engine);
