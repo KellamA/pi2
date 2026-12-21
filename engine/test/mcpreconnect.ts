@@ -5,13 +5,16 @@
 //
 // The test MCP server says in a file each time it starts, can be held before it answers `initialize` (while a file is
 // there), and has a tool that answers only once a file is there: nothing here is timed, except the bound on how long a
-// replaced copy may run, which is what one check is about.
+// replaced copy may run, which is what one check is about. Each copy holds a connection to this test for as long as its
+// process runs, which is how the test tells that a copy has stopped (#1780): never by its process number, which the
+// system may have given to another process by then.
 
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, createServer as createNetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { restoreBackup } from "../src/backup.ts";
@@ -22,7 +25,7 @@ import { awakeStandIn, EngineClient, standInApp, stop, testKeychain, until } fro
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi2-mcpreconnect-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 const engines: ChildProcess[] = [];
-/** Every server process started, from the file the servers write: name and process number. */
+/** Every server process started, from the file the servers write: name and process number, as a label only. */
 const startsFile = join(scratch, "starts");
 
 function step(name: string): void {
@@ -45,31 +48,69 @@ function valuesInMemory() {
 		},
 	};
 }
+/**
+ * Each test server's connection to this test, under the process number it gives, which is a label here and is never
+ * signalled. The connection is open for as long as that process runs, however it ends, so a closed one is a copy that
+ * has stopped; and closing it from here ends that copy (below), so none can outlive the test.
+ */
+const lives = new Map<number, { socket: Socket; open: boolean }>();
+/** Said first by each test server, so that a connection from anything else is never taken for one. */
+const livesToken = randomBytes(16).toString("hex");
+const livesServer = createNetServer((socket) => {
+	// Neither it nor the listener keeps this process running: a failed check ends the test whatever is still open.
+	socket.unref();
+	socket.setEncoding("utf8");
+	socket.on("error", () => {});
+	let first = "";
+	const greeted = (chunk: string) => {
+		first += chunk;
+		const end = first.indexOf("\n");
+		if (end === -1) return;
+		socket.off("data", greeted);
+		const [token, pid] = first.slice(0, end).split(" ");
+		if (token !== livesToken || !/^\d+$/.test(pid ?? "")) return void socket.destroy();
+		const live = { socket, open: true };
+		lives.set(Number(pid), live);
+		socket.on("close", () => {
+			live.open = false;
+		});
+		// Only once it is known here does the server say in the starts file that it started, and answer anything: every
+		// copy a check can name is one whose connection is in `lives`.
+		socket.write("\n");
+	};
+	socket.on("data", greeted);
+}).unref();
+const livesPort = (): number => (livesServer.address() as AddressInfo).port;
+/** Whether the test server that gave this process number is still running: whether its connection is still open. */
 const alive = (pid: number): boolean => {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
+	const live = lives.get(pid);
+	if (live === undefined) throw new Error(`No test server that gave the process number ${pid} has connected to this test`);
+	return live.open;
 };
 function starts(name?: string): { name: string; pid: number }[] {
 	const lines = existsSync(startsFile) ? readFileSync(startsFile, "utf8").split("\n").filter((line) => line !== "") : [];
 	return lines.map((line) => line.split(" ")).map(([server, pid]) => ({ name: server!, pid: Number(pid) })).filter((start) => name === undefined || start.name === name);
 }
 
-// The test server. `node server.mjs <name> <starts file> <slow file>`: says it started, answers `initialize` only while
-// the slow file is not there, then answers `env` with its process number, and `hold` once the file named in its
-// arguments is there (saying first, in the file `held`, that it holds). It ends as soon as its stdin closes, even while
-// it holds a call: when what started it closes the connection, or exits however it ends.
+// The test server. `node server.mjs <name> <starts file> <slow file> <port> <token>`: connects to this test on
+// 127.0.0.1 and, once the test has its connection, says it started; answers `initialize` only while the slow file is not
+// there, then answers `env` with its process number, and `hold` once the file named in its arguments is there (saying
+// first, in the file `held`, that it holds). It ends as soon as its stdin closes, even while it holds a call or before it
+// has answered `initialize`: when what started it closes the connection, or exits however it ends. It ends as soon as its
+// connection to this test closes too, so that it never outlives the test, whatever holds its stdin.
 const serverPath = join(scratch, "server.mjs");
 writeFileSync(
 	serverPath,
 	`
 import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { createInterface } from "node:readline";
-const [name, startsFile, slowFile] = process.argv.slice(2);
-appendFileSync(startsFile, name + " " + process.pid + "\\n");
+const [name, startsFile, slowFile, port, token] = process.argv.slice(2);
+const lives = connect(Number(port), "127.0.0.1");
+lives.on("error", () => process.exit(1)).on("close", () => process.exit(0));
+lives.write(token + " " + process.pid + "\\n");
+const known = new Promise((resolve) => lives.once("data", resolve));
+known.then(() => appendFileSync(startsFile, name + " " + process.pid + "\\n"));
 const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
 const text = (id, value) => reply(id, { content: [{ type: "text", text: value }] });
 const when = (ready, then) => {
@@ -81,7 +122,7 @@ const when = (ready, then) => {
 	}, 25);
 };
 const schema = { type: "object", properties: { gate: { type: "string" }, held: { type: "string" } } };
-createInterface({ input: process.stdin }).on("line", (line) => {
+createInterface({ input: process.stdin }).on("line", (line) => void known.then(() => {
 	const message = JSON.parse(line);
 	if (message.method === "initialize") when(() => !existsSync(slowFile), () => reply(message.id, { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name, version: "1" } }));
 	else if (message.method === "tools/list") reply(message.id, { tools: [
@@ -94,12 +135,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		when(() => existsSync(message.params.arguments.gate), () => text(message.id, "held by " + process.pid));
 	}
 	else if (message.id !== undefined) reply(message.id, {});
-}).on("close", () => process.exit(0));
+})).on("close", () => process.exit(0));
 `,
 );
 
 const slow = (name: string) => join(scratch, `slow-${name}`);
-const serverConfig = (id: string, name: string) => ({ id, name, transport: "stdio", command: process.execPath, args: [serverPath, id, startsFile, slow(id)], enabled: true });
+const serverConfig = (id: string, name: string) => ({ id, name, transport: "stdio", command: process.execPath, args: [serverPath, id, startsFile, slow(id), String(livesPort()), livesToken], enabled: true });
 let holds = 0;
 /** Files for one held call: where the server says it holds it, and the file that lets it answer. */
 function hold(): { held: string; gate: string } {
@@ -114,6 +155,10 @@ function refusedOffLoopback(): string[] {
 }
 
 try {
+	await new Promise<void>((resolve, reject) => {
+		livesServer.once("error", reject);
+		livesServer.listen(0, "127.0.0.1", () => resolve());
+	});
 	// ---- A restored backup's servers, and the tokens the Keychain keeps under their ids (#1747)
 	//
 	// Settings made up here, a credential store kept in memory, and an address nothing answers on (port 1): what is checked
@@ -864,7 +909,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 
 			// A change does not wait for a connection that never comes.
 			writeFileSync(slow("stuck"), "");
-			const stuck = { name: "Stuck", transport: "stdio", command: process.execPath, args: [serverPath, "stuck", startsFile, slow("stuck")] };
+			const stuck = { name: "Stuck", transport: "stdio", command: process.execPath, args: [serverPath, "stuck", startsFile, slow("stuck"), String(livesPort()), livesToken] };
 			const connecting = servers.save(stuck);
 			await until("the stuck server to start", () => starts("stuck").length === 1);
 			assert.equal(server("stuck").status, "connecting");
@@ -1255,6 +1300,9 @@ net.Socket.prototype.connect = function (...args) {
 	if (reached !== join(scratch, "home", "engine.sock")) rmSync(join(reached, ".."), { force: true });
 	// A test server left running by a check that failed part-way ends by itself once its stdin closes: when the McpServers
 	// above are stopped, the engine stopped above exits, or this process does. None is signalled by a number written down.
+	// It ends too once its connection to this test closes, here, should something still hold its stdin.
+	for (const { socket } of lives.values()) socket.destroy();
+	livesServer.close();
 	rmSync(scratch, { recursive: true, force: true });
 }
 
