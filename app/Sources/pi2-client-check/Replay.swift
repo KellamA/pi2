@@ -11,7 +11,7 @@ import PiModels
 /// only what changed, so that the text says what every view reading the client would have read.
 ///
 /// What the client keeps in types that are still the app's alone, or only hands to the app (the pictures' and looking's
-/// models, `LocalServer`, the computer's, the browser's and sign-in's events), is written as the JSON it is, as the client
+/// models, the computer's, the browser's and sign-in's events), is written as the JSON it is, as the client
 /// keeps the events of a feature in a file of its own (`ExtraEvents`); and an answer to a request the client did not make,
 /// which it lets go, is written as the engine sent it.
 @MainActor
@@ -97,9 +97,9 @@ final class Replay: EngineSessionHost {
     }
 
     /// The events the client keeps in `extras` for a feature in a file of its own.
-    private static let extraKinds: Set<String> = ["limits", "memory", "coauthor", "priority", "local", "chat", "compactionSettings", "work", "github", "reports", "awake", "agentDefault"]
+    private static let extraKinds: Set<String> = ["limits", "memory", "coauthor", "priority", "chat", "compactionSettings", "work", "github", "reports", "awake", "agentDefault"]
     /// The events the client reads into types that are still the app's, or hands to the app.
-    private static let appKinds: Set<String> = ["pictures", "look", "local.running", "auth", "computer", "browser"]
+    private static let appKinds: Set<String> = ["pictures", "look", "auth", "computer", "browser"]
 
     private func write(_ line: String) { lines.append(line) }
 

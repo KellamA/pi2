@@ -19,7 +19,6 @@ import {
 	type SimpleStreamOptions,
 	type ThinkingLevelMap,
 } from "@earendil-works/pi-ai";
-import { lazyStream } from "@earendil-works/pi-ai/api/lazy";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
@@ -27,7 +26,6 @@ import { openrouterImagesApi } from "@earendil-works/pi-ai/api/openrouter-images
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { isAttachmentBlock } from "./attachments.ts";
-import type { LocalSetup } from "./localengine.ts";
 import { endpointLister, FileModelsStore, type ListedModel, type ListedModels, listerFor, listingFailure, listingLabel, type ListingScrub, REFRESH_FAILED } from "./modellists.ts";
 import { separateStreamingCalls } from "./modelcalls.ts";
 import { placingPromptChanges } from "./promptchanges.ts";
@@ -36,26 +34,15 @@ import { THINKING_LEVELS } from "./thinkingretry.ts";
 
 export const DEMO_PROVIDER = "demo";
 export const DEMO_MODEL = "demo-1";
-/** The provider of the models set up on this Mac, whether or not one is running (#173). */
-export const LOCAL_PROVIDER = "local";
-export const LOCAL_PROVIDER_NAME = "On this Mac";
 
 /**
- * The thinking level a conversation gets when nothing chose one, for its model: Medium for a model on this Mac, and the
- * library's default (Off) for the rest. Qwen3.8-Flash-Next left to itself thinks at length (2,300 tokens, 31 seconds,
- * before a 200-word story); told a level it thinks for a few lines on a short task, and still reasons before it calls a
- * tool, which Off once did not (#293). On agent steps that need reasoning, Medium thought least: 12,445 tokens over 18
- * requests, against 16,891 at High and 25,772 at Low, whose "keep your thinking brief" made it think longer (#606).
- * An agent's own thinking level, or the person's choice, wins.
+ * The thinking level a conversation gets when nothing chose one, for its model: none of its own, so the library's
+ * default (Off), for every model. Only the models pi² ran on this Mac had one (Medium), and that hosting is gone (#1738);
+ * an agent's own thinking level, or the person's choice, still wins.
  */
-export function defaultThinking(model: { provider: string } | null | undefined): "medium" | null {
-	return model?.provider === LOCAL_PROVIDER ? "medium" : null;
+export function defaultThinking(_model: { provider: string } | null | undefined): null {
+	return null;
 }
-
-/** A model on this Mac, ready to be asked: where, with which key, and until when. `done` lets it go. */
-export type LocalLease = { baseUrl: string; key: string; signal: AbortSignal; done(): void };
-/** What runs the models on this Mac (localrun.ts): what is set up, and a lease on one, started if need be. */
-export type LocalRunner = { setup(): LocalSetup; lease(modelId: string, signal?: AbortSignal): Promise<LocalLease> };
 
 export type EndpointApi = "openai-completions" | "openai-responses" | "anthropic-messages";
 type RefreshMark = { found?: "refresh"; new?: true; unlisted?: true };
@@ -70,7 +57,7 @@ function endpointWithoutKeyMark({ keyUnconfirmed: _keyUnconfirmed, ...endpoint }
 export type ProviderInfo = {
 	id: string;
 	name: string;
-	kind: "builtin" | "custom" | "demo" | "local";
+	kind: "builtin" | "custom" | "demo";
 	keyAuth: boolean;
 	oauth: { name: string; subscription: boolean } | null;
 	/** How the provider is configured right now, or null when it is not. */
@@ -955,79 +942,8 @@ function endpointProvider(config: EndpointConfig, owned: EndpointAuth): Provider
 	});
 }
 
-/**
- * The models set up on this Mac, as a provider: they go through the same OpenAI-compatible path as an endpoint of the
- * person's own (`endpointProvider`), but pi² runs the server. Each request first takes a lease on its model from the
- * runner, which starts it if need be and waits until it has loaded, and is then sent to wherever it runs now, with the
- * key made for that run. The list is read from what is set up each time it is asked for, so it follows the downloads.
- */
-function localProvider(runner: () => LocalRunner | undefined): Provider {
-	const api = openAICompletionsApi();
-	const built = new Map<string, { stamp: string; model: Model<"openai-completions"> }>();
-	const models = (): Model<"openai-completions">[] =>
-		(runner()?.setup().models ?? []).map((entry) => {
-			const stamp = JSON.stringify(entry);
-			const known = built.get(entry.id);
-			if (known?.stamp === stamp) return known.model;
-			const thinks = entry.options.reasoning !== false;
-			const model = {
-				id: entry.id,
-				name: entry.name,
-				api: "openai-completions",
-				provider: LOCAL_PROVIDER,
-				// Where it runs is known only once it is started: a lease gives it.
-				baseUrl: "http://127.0.0.1",
-				// Qwen3.8-Flash-Next thinks, and Strata takes `reasoning_effort` none, low, medium, high and xhigh, minimal
-				// being none to it (#290). `options.reasoning: false` says a model does not.
-				reasoning: thinks,
-				...(thinks ? { thinkingLevelMap: { off: "none", minimal: null, xhigh: "xhigh" } } : {}),
-				input: entry.options.vision === true ? ["text", "image"] : ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: entry.contextSize,
-				maxTokens: Math.min(16_384, Math.floor(entry.contextSize / 4)),
-				// A section of the system prompt that changes (the background commands, as one starts and ends) is sent in
-				// place as a later system message, which Strata's server turns into a user message where it is. Folded back
-				// into the first one, as pi-ai does for a model without this, it changed the start of the prompt, and the
-				// engine read the whole conversation again: 97 times in six tickets, 68 minutes (#606). Tools are still
-				// sent whole at the top: Strata takes no tool added in a later message.
-				compat: { supportsDeveloperRole: false, supportsReasoningEffort: thinks, supportsLongCacheRetention: false, supportsMidConvoSystemMessages: true },
-			} as Model<"openai-completions">;
-			built.set(entry.id, { stamp, model });
-			return model;
-		});
-	/** A stream that first waits for the model to be ready, then is the endpoint's stream to where it runs. */
-	const leased =
-		(streamOf: ProviderStreamFunction): ProviderStreamFunction =>
-		(model, context, options) =>
-			lazyStream(
-				model,
-				async () => {
-					const local = runner();
-					if (local === undefined) throw new Error("Models on this Mac cannot be run yet: pi²'s engine is still starting.");
-					const lease = await local.lease(model.id, options?.signal);
-					const stream = streamOf({ ...model, baseUrl: lease.baseUrl }, context, { ...options, apiKey: lease.key, signal: lease.signal } as never);
-					void stream.result().finally(() => lease.done());
-					return stream;
-				},
-				undefined,
-				options?.signal,
-			);
-	const base = createProvider({
-		id: LOCAL_PROVIDER,
-		name: LOCAL_PROVIDER_NAME,
-		// Always configured: the key is made for each run of the server, and given with its lease.
-		auth: { apiKey: { name: LOCAL_PROVIDER_NAME, resolve: async () => ({ auth: { apiKey: KEYLESS } }) } },
-		models: [],
-		api: { stream: leased(api.stream), streamSimple: leased(api.streamSimple as ProviderStreamFunction) },
-	});
-	return { ...base, getModels: models, getAllModels: models };
-}
-
-type ProviderStreamFunction = Provider["stream"];
-
 export class Providers {
 	readonly models: MutableModels;
-	#local: LocalRunner | undefined;
 	readonly #credentials: CredentialStore;
 	readonly #endpointsPath: string;
 	#endpoints: EndpointConfig[];
@@ -1169,20 +1085,6 @@ export class Providers {
 			this.models.setProvider(endpointProvider(endpoint, this.#endpointAuth));
 		}
 		if (unreadable > 0) this.#log(`${unreadable} saved endpoint(s) could not be read and were left out`);
-		this.models.setProvider(localProvider(() => this.#local));
-	}
-
-	/** Hands the `local` provider what runs its models (localrun.ts). Until then, it lists none. */
-	connectLocal(runner: LocalRunner): void {
-		this.#local = runner;
-	}
-
-	/**
-	 * Whether the models set up on this Mac can be run now: an engine is set up for them, as `local-models.json` says. Its
-	 * models are listed whether or not one is (#1363: a phone's default model for agents is held to this).
-	 */
-	localRunnable(): boolean {
-		return this.#local?.setup().engine != null;
 	}
 
 	// ---- Models added by hand to built-in providers
@@ -1486,7 +1388,7 @@ export class Providers {
 		if (storedOnly) await this.models.refresh({ allowNetwork: false, signal });
 		if (signal.aborted) return { at, providers: [] };
 		const ids = new Set([...this.models.getProviders().map((provider) => provider.id), ...this.#savingEndpoints.keys()]);
-		const selected = [...ids].filter((one) => one !== DEMO_PROVIDER && one !== LOCAL_PROVIDER && (id === undefined || one === id));
+		const selected = [...ids].filter((one) => one !== DEMO_PROVIDER && (id === undefined || one === id));
 		const results = await Promise.all(selected.map(async (providerId) => {
 			const result = await this.#refreshOne(providerId, storedOnly, signal);
 			if (result !== undefined && !signal.aborted) {
@@ -1916,7 +1818,7 @@ export class Providers {
 		return Promise.all(
 			providers.map(async (provider): Promise<ProviderInfo> => {
 				const endpoint = this.#endpoints.find((e) => e.id === provider.id) ?? null;
-				const kind = provider.id === DEMO_PROVIDER ? "demo" : provider.id === LOCAL_PROVIDER ? "local" : endpoint ? "custom" : "builtin";
+				const kind = provider.id === DEMO_PROVIDER ? "demo" : endpoint ? "custom" : "builtin";
 				// A broken credential (say, a refresh that failed) reads as not configured; signing in again fixes it.
 				const check = await this.models.checkAuth(provider.id).catch(() => undefined);
 				return {

@@ -10866,24 +10866,36 @@ try {
 		await app.call("providers.setHiddenModels", { id: "demo", hidden: ["demo-1"] });
 		assert.equal((await ask("settings.setAgentDefault", { model: demo })).error, MODEL_NOT_OFFERED, "one switched off on the Mac");
 		await app.call("providers.setHiddenModels", { id: "demo", hidden: [] });
-		// A model set up on this Mac with no engine to run it (#1363's security read): the `local` provider lists it, the
-		// Mac's own call takes it as before, and a phone's is refused until an engine is set up.
+		// A model of the engine that once ran models on this Mac (#1363's security read; that hosting went in #1738): what it
+		// left in the data folder, with its engine set up or not, offers no model. A phone's choice of an old pack is refused,
+		// and so is the Mac's own, the file is left as it was, and the phone's old request for their status reaches no
+		// handler: it is refused as a request no table holds.
 		const localModels = join(home, "local-models.json");
 		const pack = { provider: "local", modelId: "pack-1363" };
-		writeFileSync(localModels, JSON.stringify({ engine: null, models: [{ id: pack.modelId, name: "A pack with no engine", pack: "pack-1363", path: join(work, "no-such-pack") }] }));
-		assert.equal((await ask("settings.setAgentDefault", { model: pack })).error, MODEL_NOT_OFFERED, "a pack present, its engine absent");
-		assert.deepEqual((await app.call("settings.setAgentDefault", { model: pack })).model, pack, "the Mac's own call takes it, as before");
-		writeFileSync(localModels, JSON.stringify({ engine: { version: "0", path: join(work, "no-such-engine") }, models: [{ id: pack.modelId, name: "A pack with an engine", pack: "pack-1363", path: join(work, "no-such-pack") }] }));
-		assert.deepEqual((await ask("settings.setAgentDefault", { model: pack })).result.model, pack, "with an engine set up, a phone's too");
-		await app.call("settings.setAgentDefault", { model: null });
+		for (const [left, what] of [
+			[{ engine: null, models: [{ id: pack.modelId, name: "A pack with no engine", pack: "pack-1363", path: join(work, "no-such-pack") }] }, "its engine absent"],
+			[{ engine: { version: "0", path: join(work, "no-such-engine") }, models: [{ id: pack.modelId, name: "A pack with an engine", pack: "pack-1363", path: join(work, "no-such-pack") }] }, "its engine set up"],
+		] as const) {
+			const text = JSON.stringify(left);
+			writeFileSync(localModels, text);
+			assert.equal((await ask("settings.setAgentDefault", { model: pack })).error, MODEL_NOT_OFFERED, `an old pack, ${what}: refused to the phone`);
+			await assert.rejects(app.call("settings.setAgentDefault", { model: pack }), /Unknown model: local\/pack-1363/, `an old pack, ${what}: unknown to the Mac's own call`);
+			assert.ok(!(app.events.providers?.models ?? []).some((model: any) => model.provider === "local"), `an old pack, ${what}: no model on this Mac listed`);
+			assert.equal((await ask("local.status")).error, ONLY_ON_THE_MAC, `an old pack, ${what}: the phone's old status request refused`);
+			assert.equal(readFileSync(localModels, "utf8"), text, `an old pack, ${what}: what was left stays as it was`);
+		}
 		rmSync(localModels);
+		// A name no list places is logged as "unknown" (devices.ts, `loggedMethod`): the old request is refused there too.
+		const logged = await logOf(phone.id);
+		assert.ok(!logged.some((entry) => entry.method === "local.status"), "the old status request is no request the log names");
+		assert.ok(logged.some((entry) => entry.method === "unknown" && entry.outcome === "refused" && entry.why === ONLY_ON_THE_MAC), "it is logged as an unknown request, refused");
 		assert.equal((await ask("settings.setAgentDefault", { model: { ...demo, baseUrl: "http://127.0.0.1:9/v1" } })).error, ONLY_ON_THE_MAC, "a model with an address beside it");
 		assert.equal((await ask("settings.setAgentDefault", { model: demo, hidden: [] })).error, ONLY_ON_THE_MAC, "a parameter it does not name");
 		assert.match((await ask("settings.setAgentDefault", { model: demo, thinkingLevel: "sideways" })).error, /has no thinking level sideways/, "the handler's own checks still hold");
 		assert.deepEqual(await byMailbox(phone, "settings.setAgentDefault", { model: demo }), ["refused", ONLY_ON_THE_MAC], "a setting needs a channel");
 		assert.ok((await logOf(phone.id)).some((entry) => entry.method === "settings.setAgentDefault" && entry.outcome === "refused" && entry.why === MODEL_NOT_OFFERED), "a model refused is logged in the words the phone was told");
 		assert.equal(app.events.agentDefault?.model, null, "none of the refused ones was chosen");
-		step("from the phone: the default model for new agents chosen, a model the Mac offers now or the model used last, logged with the model and never notified; one unknown, of a provider not connected or switched off refused, as is any other shape or parameter, and the mailbox");
+		step("from the phone: the default model for new agents chosen, a model the Mac offers now or the model used last, logged with the model and never notified; one unknown, of a provider not connected or switched off refused, as is any other shape or parameter, and the mailbox; an old model on this Mac refused to both, and the phone's old local.status refused");
 
 		// A refresh changes the menu on both peers; provider status and provenance are Mac settings.
 		{
@@ -11767,12 +11779,18 @@ try {
 			}
 			assert.doesNotMatch(JSON.stringify(entries), /synthetic summary instruction|An idle reset note|A queued reset note/);
 		});
-		await checkSideChat("a local model with no engine stays the Mac's choice alone", async () => {
+		// What the engine that once ran models on this Mac left (#1738), with its engine set up or not, offers no model the
+		// side chat may be put on from a phone, and is left as it was.
+		await checkSideChat("an old model on this Mac, its engine set up or not, is no side chat's choice from a phone", async () => {
 			const localModels = join(home, "local-models.json");
 			const pack = { provider: "local", modelId: "pack-side-chat" };
-			writeFileSync(localModels, JSON.stringify({ engine: null, models: [{ id: pack.modelId, name: "A pack with no engine", pack: pack.modelId, path: join(work, "no-such-pack") }] }));
 			try {
-				assert.equal((await askSide("conversation.configure", { id, model: pack })).error, MODEL_NOT_OFFERED);
+				for (const strata of [null, { version: "0", path: join(work, "no-such-engine") }]) {
+					const text = JSON.stringify({ engine: strata, models: [{ id: pack.modelId, name: "An old pack", pack: pack.modelId, path: join(work, "no-such-pack") }] });
+					writeFileSync(localModels, text);
+					assert.equal((await askSide("conversation.configure", { id, model: pack })).error, MODEL_NOT_OFFERED, `its engine ${strata === null ? "absent" : "set up"}`);
+					assert.equal(readFileSync(localModels, "utf8"), text, "what was left stays as it was");
+				}
 			} finally {
 				rmSync(localModels);
 			}

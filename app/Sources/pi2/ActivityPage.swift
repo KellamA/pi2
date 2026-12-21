@@ -5,7 +5,7 @@ import SwiftUI
 // conversation, apart from the agents' runs. Those are on Now and the Dashboard, with Stop (#645), with the restart
 // notice; schedules are each project's Settings tab's (#656).
 
-/// Background commands left running and models running on this Mac, each with what can be done to it.
+/// Background commands left running, each with what can be done to it.
 struct ActivityPage: View {
     let model: AppModel
     private var engine: EngineClient { model.engine }
@@ -13,16 +13,15 @@ struct ActivityPage: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                if engine.backgroundCommands.isEmpty && engine.localRunning.isEmpty {
+                if engine.backgroundCommands.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Nothing is running in the background").font(.headline)
-                        Text("Commands an agent leaves running, and models running on this Mac, show here with a way to stop them. The agents at work are on each project’s Now tab and on the Dashboard.")
+                        Text("Commands an agent leaves running show here with a way to stop them. The agents at work are on each project’s Now tab and on the Dashboard.")
                             .font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 if !engine.backgroundCommands.isEmpty { BackgroundCommandsSection(model: model) }
-                if !engine.localRunning.isEmpty { LocalModelsActivity(model: model) }
             }
             .padding(.horizontal, 28).padding(.vertical, 22)
             .frame(maxWidth: 800, alignment: .leading)
@@ -34,21 +33,15 @@ struct ActivityPage: View {
     }
 }
 
-/// How many background commands and models on this Mac are running, in words: "2 background commands · 1 model on this
-/// Mac". Nil when neither is.
+/// How many background commands are running, in words: "2 background commands". Nil when none is.
 @MainActor
 struct ActivityCounts {
     let engine: EngineClient
 
     var commands: Int { engine.backgroundCommands.count }
-    var models: Int { engine.localRunning.count }
 
     var words: String? {
-        let parts = [
-            commands == 0 ? nil : "\(commands) background command\(commands == 1 ? "" : "s")",
-            models == 0 ? nil : "\(models) model\(models == 1 ? "" : "s") on this Mac",
-        ].compactMap(\.self)
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        commands == 0 ? nil : "\(commands) background command\(commands == 1 ? "" : "s")"
     }
 }
 
@@ -60,7 +53,7 @@ struct ActivityRowBadge: View {
     var body: some View {
         let counts = ActivityCounts(engine: engine)
         if let words = counts.words {
-            Tag("\(counts.commands + counts.models)", .acc).fixedSize()
+            Tag("\(counts.commands)", .acc).fixedSize()
                 .help(words)
                 .accessibilityLabel(words)
         }
