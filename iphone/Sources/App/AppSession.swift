@@ -62,12 +62,16 @@ final class AppSession: EngineSessionHost {
         engine.host = self
     }
 
-    /// Connects the client over `transport`, and says how the bar is to describe it.
-    func start(_ transport: any EngineTransport, as connection: Connection) {
+    /// Connects the client over `transport`, and says how the bar is to describe it. `live` only for the paired Mac's
+    /// channel (`PhoneLink`'s two starts of `RecordingTransport(connection.transport(), …)`): what comes on it is the
+    /// Mac's now, so its `teams` event can be this connection's (`EngineSession.teamsThisConnection`, 38.3). Every other
+    /// transport (the kept copy, the locked stand-in, the demo, a debug build's replay, a test's) is not. Each start, the
+    /// same transport's again included, begins with nothing of this connection's until it is ready and says it anew.
+    func start(_ transport: any EngineTransport, as connection: Connection, live: Bool = false) {
         self.connection = connection
         // The client lets an old transport go only when it closes; one replaced while it runs is let go here.
         if let old = engine.transport, old !== transport { old.cancel() }
-        engine.connect(transport)
+        engine.connect(transport, live: live)
     }
 
     // MARK: - EngineSessionHost
