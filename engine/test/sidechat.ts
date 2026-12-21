@@ -1427,22 +1427,36 @@ try {
 	await c.call("conversation.archive", { id: ks });
 	step("an orchestrator's own model that ran on this Mac and is gone is held for its side chat, with no conversation with it, until another is chosen");
 
-	// Until that hosting is removed (#1738), a model set up on this Mac can still be picked: set up with no engine to run
-	// it, as local-models.json said, and never sent anything. Once gone, it is held, not passed by for a later tier.
-	if (c.events.providers.providers.some((provider: Event) => provider.id === "local")) {
-		const localModels = join(home, "local-models.json");
-		writeFileSync(localModels, JSON.stringify({ engine: null, models: [{ id: pack.modelId, name: "A pack of #1736", pack: "pack-1736", path: join(home, "no-such-pack") }] }));
-		await c.call("conversation.configure", { id: ns, model: pack });
-		await c.until("the pack picked", () => c.state(ns)?.sideChatModel?.from === "project" && c.state(ns)?.sideChatModel?.next?.provider === "local");
-		rmSync(localModels);
-		const picked = await heldIn(ns, "Only on this Mac.");
-		assert.deepEqual([picked.sideChatModel, picked.failure.detail], [{ from: "none", gone: pack, next: null }, noneOffered], "the orchestrator's model, offered, is not taken in its place");
-		assert.deepEqual(chosenFor(N)?.model, pack, "the choice is kept as it was");
-		await c.call("conversation.configure", { id: ns, model: demoText });
-		await c.answer(ns, "And on the model chosen now?");
-		assert.equal(c.items(ns, "assistant").at(-1)!.model, "demo-text");
-		step("a side chat's pick that ran on this Mac and is gone is held, not passed by for a later tier, until another is chosen");
+	// A side chat's own pick of such a model, as an engine from before that hosting was removed (#1738) stored it. No
+	// engine offers one now and `conversation.configure` refuses it, so it is written into the stopped engine's store, as
+	// the restart above does. The tiers after it are offered (the model last picked for any side chat, and the
+	// orchestrator's), and neither is taken in its place.
+	await c.call("conversation.configure", { id: anew.id, model: demoText });
+	assert.deepEqual(lastPicked()?.model, demoText, "the next tier, last picked for any side chat, is offered");
+	c.close();
+	await stop(engine);
+	const older = new DatabaseSync(join(home, "session.sqlite"));
+	try {
+		const latest = older.prepare("SELECT r.document_id AS doc, r.seq FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.document_id DESC, r.seq DESC LIMIT 1").get(JSON.stringify("pi2.projects"))!;
+		assert.equal(older.prepare("UPDATE document_revisions SET content = json_set(content, ?, json(?)) WHERE document_id = ? AND seq = ?").run(`$.sideChatModels.\"${N}\"`, JSON.stringify({ model: pack }), latest.doc!, latest.seq!).changes, 1);
+	} finally {
+		older.close();
 	}
+	engine = boot();
+	c = client = await Client.connect(engine, home);
+	await c.until("first events", () => c.events.agents && c.events.projects && c.events.library && c.events.providers);
+	assert.ok(!c.events.providers.providers.some((provider: Event) => provider.id === pack.provider), "no provider offers it");
+	await c.open(anew.id);
+	await c.open(ns);
+	const picked = await heldIn(ns, "Only on this Mac.");
+	assert.deepEqual([picked.sideChatModel, picked.failure.detail], [{ from: "none", gone: pack, next: null }, noneOffered], "the model last picked and the orchestrator's, offered, are not taken in its place");
+	assert.deepEqual([chosenFor(N)?.model, lastPicked()?.model], [pack, demoText], "the choice is kept as it was, and so is the last pick");
+	// Another model chosen for the side chat on purpose: the next question is answered on it.
+	await c.call("conversation.configure", { id: ns, model: demoText });
+	assert.deepEqual(chosenFor(N)?.model, demoText, "the choice made now replaces it");
+	await c.answer(ns, "And on the model chosen now?");
+	assert.equal(c.items(ns, "assistant").at(-1)!.model, "demo-text");
+	step("a side chat's pick that ran on this Mac, stored before that hosting was removed, is held, not passed by for a later tier, until another is chosen");
 
 	// ---- A provider signed out, checked by the question itself; and not one model offered (#1347)
 
