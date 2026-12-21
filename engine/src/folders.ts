@@ -15,14 +15,19 @@
 //   something else lends it.
 // A deleted project lends none of these, through itself, its agents or its conversations. Never a folder's contents,
 // never a parent of one, never a folder that is not there now, never the data folder or anything in it (pi²'s own
-// worktrees among them) or the scratch folders, nor a worktree pi²'s record names wherever it now is, by the path as
-// used, once links are followed, or anywhere on the way between (`realOutside`): each path used is followed a name at a
-// time, every link where it is met, and one whose way passes through any of those lends nothing (another name for the
-// worktrees' folder, then a link out on a branch; a chain of links into one; so too a fork of a managed conversation,
-// which takes its folder from the conversation it was forked from but has no record of its own, #1254), nor one whose
-// way cannot be told. Never a folder that holds the data folder or a scratch folder (the home folder, `~/Library`,
-// `/`), though a way may pass through one; and never one whose path holds something shaped like a key, which
-// the masks of 5.7 would change (the phone could not send it back). Folders no project has come first, the one used last first; then those of projects, the same way.
+// worktrees among them) or the scratch folders, nor the worktree at a path pi²'s record names, by the path as used, once
+// links are followed, or anywhere on the way between (`realOutside`): each path used is followed a name at a time, every
+// link where it is met, and one whose way passes through any of those lends nothing (another name for the worktrees'
+// folder, then a link out on a branch; a chain of links into one; so too a fork of a managed conversation, which takes
+// its folder from the conversation it was forked from but has no record of its own, #1254), nor one whose way cannot be
+// told. The record knows a worktree only by its path: one moved by hand is not known at its new place. Never a folder
+// that holds the data folder or a scratch folder (the home folder, `~/Library`, `/`), though a way may pass through
+// one. Each of pi²'s folders, each place on a way, and what a folder holds are told by identity on the disk (device and
+// inode) as well as by text, since macOS gives a folder more names than one that realpath keeps as given
+// (`/System/Volumes/Data/…`, `/.nofollow/…`): so `/System/Volumes/Data` holds the data folder as `/` does (#1733); and
+// while the identity of one of pi²'s folders that is there cannot be read, nothing is offered. And never one whose path
+// holds something shaped like a key, which the masks of 5.7 would change (the phone could not send it back). Folders no
+// project has come first, the one used last first; then those of projects, the same way.
 // Every string of the answer is masked again on its way to a phone (remote.ts, `forDevice`), as everything sent to one
 // is. The answer a device was sent is kept for that device alone (remote.ts and answers.ts, `offeredToDevice`), and its
 // device row for `projects.create` takes a folder from that phone only by the exact text of one it was offered (4.2):
@@ -243,15 +248,13 @@ async function folderOf(engine: Engine, id: number, keeping: Kept | undefined): 
 }
 
 /**
- * Whether what an answer offered is still as it was: each folder used that it offers has the real path it had then (a
- * folder moved behind a link, or a link pointed elsewhere, has not), and each folder it offers is still a folder.
+ * Whether what an answer offered is still as it was: each folder used that it offers lends the real path it lent then,
+ * judged again in full against pi²'s folders as they are now (a folder moved behind a link, a link pointed elsewhere, or
+ * a way that came to pass through one of pi²'s folders by any name, has not), and each folder it offers is still a folder.
  */
-function stillThere(last: NonNullable<Kept["offered"]>, ways: readonly string[]): boolean {
+function stillThere(last: NonNullable<Kept["offered"]>, privates: Privates): boolean {
 	try {
-		return (
-			last.sources.every(([path, found]) => real(path) === found && realOutside(path, ways) === found) &&
-			last.folders.every((folder) => statSync(folder.path).isDirectory())
-		);
+		return last.sources.every(([path, found]) => lent(path, privates) === found) && last.folders.every((folder) => statSync(folder.path).isDirectory());
 	} catch {
 		return false;
 	}
@@ -321,26 +324,86 @@ function usedFolders(all: Project[], agents: AgentProfile[], conversations: Reco
 	return { used, use, projects, started };
 }
 
+/** A folder's identity on the disk, `device:inode`, whatever name reaches it: undefined when nothing is there, null when it cannot be told. */
+function identity(path: string): string | null | undefined {
+	try {
+		const info = statSync(path, { bigint: true });
+		return `${info.dev}:${info.ino}`;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code === "ENOENT" || code === "ENOTDIR" ? undefined : null;
+	}
+}
+
 /**
- * pi²'s own folders, each as given and by its real path: `own`, the data folder and the scratch folders, which no folder
- * offered is in or holds; and `ways`, those and the worktrees pi²'s record names wherever they are now, which no folder
- * used may pass through on its way (#1254).
+ * pi²'s own folders (#1254): `own`, the data folder and the scratch folders, each as given and by its real path, which no
+ * folder offered is in or holds; `ways`, those and the worktrees at the paths pi²'s record names, which no folder used
+ * may pass through on its way; and the identities of each (#1733), since macOS gives a folder more than one absolute
+ * name that realpath keeps as given (`/System/Volumes/Data/…` beside the ordinary one, `/.nofollow/…`), so that no
+ * comparison of text alone tells them. `ownNames`, each own folder's names from `/`, by which `holdsOwn` looks for it
+ * under a folder. `untold` when the identity of one that is there cannot be read: then no folder used lends any.
  */
-function privateFolders(home: string, worktrees: readonly string[]) {
+type Privates = { own: string[]; ways: string[]; ownIds: Set<string>; wayIds: Set<string>; ownNames: string[][]; untold: boolean };
+
+function privateFolders(home: string, worktrees: readonly string[]): Privates {
 	const given = [home, scratchRoot(home)];
-	const own = [...given, ...given.map((folder) => real(folder) ?? folder)];
-	return { own, ways: [...own, ...worktrees, ...worktrees.map((folder) => real(folder) ?? folder)] };
+	const own = [...new Set([...given, ...given.map((folder) => real(folder) ?? folder)])];
+	const ways = [...new Set([...own, ...worktrees, ...worktrees.map((folder) => real(folder) ?? folder)])];
+	let untold = false;
+	const ids = (folders: readonly string[]) => {
+		const found = new Set<string>();
+		for (const folder of folders) {
+			const id = identity(folder);
+			if (id === null) untold = true;
+			else if (id !== undefined) found.add(id);
+		}
+		return found;
+	};
+	const ownIds = ids(own);
+	const wayIds = ids(ways);
+	const ownNames = [...new Set(own.map((folder) => resolve(folder)))].map((folder) => folder.split("/").filter((name) => name !== ""));
+	return { own, ways, ownIds, wayIds, ownNames, untold };
+}
+
+/**
+ * Whether folder `found` (a real path) is or holds one of pi²'s own folders under another name (#1733): each tail of an
+ * own folder's names, from the whole path to its last name, is looked for under `found`, a name at a time with no link
+ * followed, and is one if its identity is the own folder's. So `/System/Volumes/Data`, or the home folder by that name,
+ * holds the data folder; a folder holding only a link to it, or a folder of the same name, does not. A name that is
+ * there but cannot be read counts as one, since what is under it cannot be told. At most a few system calls a name.
+ */
+function holdsOwn(found: string, privates: Privates): boolean {
+	for (const names of privates.ownNames) {
+		tails: for (let from = 0; from <= names.length; from++) {
+			let at = found;
+			try {
+				let info = lstatSync(at, { bigint: true });
+				for (const name of names.slice(from)) {
+					at = at === "/" ? `/${name}` : `${at}/${name}`;
+					info = lstatSync(at, { bigint: true });
+					if (info.isSymbolicLink()) continue tails;
+				}
+				if (privates.ownIds.has(`${info.dev}:${info.ino}`)) return true;
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				if (code !== "ENOENT" && code !== "ENOTDIR") return true;
+			}
+		}
+	}
+	return false;
 }
 
 /**
  * `path`'s real path, worked out a name at a time from `/`, each link followed where it is met, as the system does; or
- * null when any place on its way is in one of `ways` (pi²'s own folders), or the way cannot be told: a name missing or
- * unreadable, more than MAX_LINKS links or MAX_NAMES names (#1254). Each place is taken by its real path, so one of
- * pi²'s folders reached by another name, a chain of links into one, or a link out of one, is found wherever on the way
- * it is; passing through a folder that only holds one of them (the home folder) is no matter.
+ * null when any place on its way is one of pi²'s `ways` or in one, or the way cannot be told: a name missing or
+ * unreadable, more than MAX_LINKS links or MAX_NAMES names, or the identity of one of those folders (#1254). Each place
+ * is taken by its real path and by its identity (#1733), so one of pi²'s folders reached by another name (a link, a
+ * chain of links, `/System/Volumes/Data/…`, `/.nofollow/…`, another case), or a link out of one, is found wherever on
+ * the way it is; passing through a folder that only holds one of them (the home folder) is no matter.
  */
-export function realOutside(path: string, ways: readonly string[]): string | null {
-	if (!path.startsWith("/")) return null;
+export function realOutside(path: string, privates: Privates): string | null {
+	if (privates.untold || !path.startsWith("/")) return null;
+	const ways = privates.ways;
 	const inside = (place: string) => ways.some((folder) => within(place, folder));
 	const pending = path.split("/").reverse();
 	let at = "/";
@@ -358,13 +421,16 @@ export function realOutside(path: string, ways: readonly string[]): string | nul
 		}
 		const next = at === "/" ? `/${name}` : `${at}/${name}`;
 		try {
-			if (lstatSync(next).isSymbolicLink()) {
+			const info = lstatSync(next, { bigint: true });
+			if (info.isSymbolicLink()) {
 				if (++links > MAX_LINKS || inside(next)) return null;
 				const target = readlinkSync(next);
 				if (target.startsWith("/")) at = "/";
 				pending.push(...target.split("/").reverse());
 				continue;
 			}
+			// One of pi²'s folders under any name: since each place before it was judged, a way into one meets it here.
+			if (privates.wayIds.has(`${info.dev}:${info.ino}`)) return null;
 		} catch {
 			return null;
 		}
@@ -377,26 +443,35 @@ export function realOutside(path: string, ways: readonly string[]): string | nul
 }
 
 /**
+ * The real path folder `path` used lends, or null for none. Never in pi²'s own folders, nor holding one (the home
+ * folder, `~/Library`, `/`): by the path as used, and once links are followed, since a folder in one can be a link out
+ * (a managed worktree's subfolder, #1464); nor by a way that passes through one, or a worktree pi² made, or cannot be
+ * told (#1254); nor by another name for either, by identity (#1733). Each path used is judged by itself, so a folder
+ * another path reaches safely is still offered by that one.
+ */
+function lent(path: string, privates: Privates): string | null {
+	const found = real(path);
+	const mine = (one: string) => privates.own.some((folder) => within(one, folder) || within(folder, one));
+	if (found === null || mine(path) || mine(resolve(path)) || mine(found)) return null;
+	if (realOutside(path, privates) !== found || holdsOwn(found, privates) || maskKeys(found) !== found) return null;
+	try {
+		return statSync(found).isDirectory() ? found : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
  * The folders to offer from what was used, each by its real path, in the order to show them, at most MAX_FOLDERS; with
  * the real path each folder used had, and the projects by their folders' real paths.
  */
 function chosenFolders(home: string, used: Map<string, number>, projects: Project[], worktrees: readonly string[]) {
-	const { own, ways } = privateFolders(home, worktrees);
+	const privates = privateFolders(home, worktrees);
 	const byReal = new Map<string, number>();
 	const resolved = new Map<string, string>();
 	for (const [path, at] of used) {
-		const found = real(path);
-		// Never in pi²'s own folders, nor holding one (the home folder, `~/Library`, `/`): by the path as used, and once
-		// links are followed, since a folder in one can be a link out (a managed worktree's subfolder, #1464); nor by a way
-		// that passes through one, or a worktree pi² made, or cannot be told (#1254). Each path used is judged by itself, so
-		// a folder another path reaches safely is still offered by that one.
-		const mine = (one: string) => own.some((folder) => within(one, folder) || within(folder, one));
-		if (found === null || mine(path) || mine(resolve(path)) || mine(found) || realOutside(path, ways) !== found || maskKeys(found) !== found) continue;
-		try {
-			if (!statSync(found).isDirectory()) continue;
-		} catch {
-			continue;
-		}
+		const found = lent(path, privates);
+		if (found === null) continue;
 		byReal.set(found, Math.max(byReal.get(found) ?? 0, at));
 		resolved.set(path, found);
 	}
@@ -452,7 +527,7 @@ export async function offeredFolders(engine: Engine | undefined = wired): Promis
 		last !== undefined &&
 		last.key === key &&
 		keeping.now() - last.at < OFFERED_MS &&
-		stillThere(last, privateFolders(engine.home, managed.folders).ways)
+		stillThere(last, privateFolders(engine.home, managed.folders))
 	) {
 		return last.folders.map((folder) => ({ ...folder }));
 	}
