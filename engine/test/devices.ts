@@ -4982,9 +4982,11 @@ async function failedStopNonces(fixture: FailedLogFixture, failures: string[]): 
 // followed writes nothing. Once a SQLite trigger fails the store's commit, a switch is refused at its commit; then a stop
 // of an activity never followed, written because the refused write may have been stored (iphone.md 7.1), and a stop of
 // one followed meet the failed Session. Each is answered "Your Mac could not save this. Look on the Mac for why.", never
-// the settings, and logged failed in those words in all three views, with nothing of SQLite's or the store's path; memory
-// and the store keep what they had, and engine.log has the store's own line, with its words, once. A function of its own,
-// called from #1496's fixture, for #1638.
+// the settings, and logged failed in those words in all three views, with nothing of SQLite's or the store's path; the
+// store keeps what it had, while memory is silenced at once all the same (the owner's decision, #1254: what a phone turns
+// off or stops is made on this Mac before its write, and stays when the write fails), and engine.log has the store's own
+// line, with its words, once. Started again on the store once it takes writes, the engine reads what was stored, and the
+// same changes asked again are written and kept. A function of its own, called from #1496's fixture, for #1638.
 type FailedPushFixture = {
 	folder: string;
 	engineLog: string;
@@ -5006,14 +5008,16 @@ async function failedPushSettings(fixture: FailedPushFixture, failures: string[]
 	const [kept, stopped, unfollowed] = [61, 62, 63].map((byte) => Buffer.alloc(16, byte).toString("base64url"));
 	const since = Date.now();
 	const follows = [{ projectId: "p-push-kept", activity: kept, since }, { projectId: "p-push-stopped", activity: stopped, since }];
-	const harness = await Harness.open(markStorageCommits(await openNodeSqliteStorage(file), log), { registry: createRegistry(), models: createModels() }, context);
+	const openHarness = async () => Harness.open(markStorageCommits(await openNodeSqliteStorage(file), log), { registry: createRegistry(), models: createModels() }, context);
+	let harness = await openHarness();
 	await harness.commit(async (tx) => {
 		(await tx.doc(DevicePushes)).devices = { [device]: { needs: true, limits: true, answers: true, quiet: [], follows: structuredClone(follows) } };
 	}, context);
 	const engine = {
 		harness: () => harness, context: () => context, log, broadcast: () => {}, agents: () => ({}), library: () => ({ conversations: {} }),
 	} as unknown as Engine;
-	const feature = devicePushes({ inbox: { get: () => undefined, list: () => [] } } as never, engine);
+	const host = { inbox: { get: () => undefined, list: () => [] } } as never;
+	let feature = devicePushes(host, engine);
 	/** What the store holds for the device now, read from the file beside the running harness. */
 	const stored = (): PushSettings | undefined => {
 		using db = new DatabaseSync(file, { readOnly: true });
@@ -5063,9 +5067,10 @@ async function failedPushSettings(fixture: FailedPushFixture, failures: string[]
 			];
 			assert.deepEqual(answers.map((answer) => [answer.error, answer.result]), Array(3).fill([STORAGE_COMMIT_FAILED, undefined]), "each answered the save sentence, never the settings");
 			assert.equal(STORAGE_COMMIT_FAILED, "Your Mac could not save this. Look on the Mac for why.");
+			// Owner's decision (#1254): what a phone turns off or stops is silenced on this Mac at once, its write refused or not.
 			const read = await ask(session, "pushes.set", {});
-			assert.deepEqual([read.error, read.result?.needs, read.result?.limits, read.result?.follows], [undefined, false, true, [shown(follows[0]!)]], "memory keeps what it had");
-			assert.deepEqual([stored()?.needs, stored()?.limits, stored()?.follows], [false, true, [follows[0]]], "and so does the store");
+			assert.deepEqual([read.error, read.result?.needs, read.result?.limits, read.result?.follows], [undefined, false, false, []], "memory is silenced all the same: limits off, the kept follow stopped");
+			assert.deepEqual([stored()?.needs, stored()?.limits, stored()?.follows], [false, true, [follows[0]]], "while the store keeps what it had");
 			const setRows = await views("pushes.set", "failed");
 			const followRows = await views("pushes.follow", "failed");
 			const counted = (entries: DeviceLogEntry[]) => entries.reduce((sum, entry) => sum + (entry.count ?? 1), 0);
@@ -5076,6 +5081,29 @@ async function failedPushSettings(fixture: FailedPushFixture, failures: string[]
 			const added = readFileSync(engineLog, "utf8").slice(before).split("\n");
 			assert.deepEqual(added.filter((line) => line.startsWith("storage: ")).map((line) => line.includes(words)), [true], "the store's own line, with its words, once");
 			assert.deepEqual(added.filter((line) => line.includes("failed store")), [], "no request said again as meeting the failed store: the store's line said that commit");
+		});
+		await checkDeviceCase(failures, "a phone's push settings the failed store did not keep, the engine started again on the store once it takes writes: what was stored read back, and the same changes asked again written, kept and logged done", async () => {
+			{
+				using db = new DatabaseSync(file);
+				db.exec("DROP TRIGGER fail_pushes");
+			}
+			serve(undefined);
+			await feature.stopping!();
+			await harness.close(context).catch(() => {});
+			harness = await openHarness();
+			feature = devicePushes(host, engine);
+			await feature.start!();
+			serve(feature.handlers);
+			const read = await ask(session, "pushes.set", {});
+			assert.deepEqual([read.error, read.result?.needs, read.result?.limits, read.result?.follows], [undefined, false, true, [shown(follows[0]!)]], "started again, the engine reads the store as it was, the refused changes not in it");
+			const again = [await ask(session, "pushes.set", { limits: false }), await ask(session, "pushes.follow", { activity: kept, on: false })];
+			assert.deepEqual(again.map((answer) => answer.error), [undefined, undefined], "asked again, each is written and answered");
+			assert.deepEqual([again[0]!.result?.limits, again[1]!.result?.follows], [false, []]);
+			assert.deepEqual([stored()?.needs, stored()?.limits, stored()?.follows], [false, false, []], "and kept in the store");
+			for (const method of ["pushes.set", "pushes.follow"]) {
+				const done = await views(method, "done");
+				assert.ok(done.every((entries) => entries.length > 1), `${method} logged done again in every view`);
+			}
 		});
 	} finally {
 		serve(undefined);
