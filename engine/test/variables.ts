@@ -1,6 +1,6 @@
 // Real document commits, stand-in Keychain. No engine process, socket, or platform credential store.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -10,6 +10,7 @@ import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, defineDoc, Harness, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { agentsEvent } from "../src/appevents.ts";
+import { createBackup, restoreBackup } from "../src/backup.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { agents, setAgents } from "../src/indexes.ts";
@@ -47,12 +48,16 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 	};
 	const commit = <T>(fn: (tx: Tx) => Promise<T>) => db.commit(fn, context);
 	const refresh = async () => setAgents((await db.snapshot(Agents, context))!.agents);
-	async function restart() {
+	const blank = (id: string, variables: AgentVariable[], createdAt: number) =>
+		({ id, name: id, description: "", color: "blue" as const, model: null, thinkingLevel: null, instructions: "", access: "ask" as const, cwd: null, delegates: [], maxTurns: null, createdAt, variables });
+	/** `between` runs while the database is closed, as a restore is made with no engine running. */
+	async function restart(between?: () => unknown) {
 		await db?.close(context);
+		await between?.();
 		db = await Harness.open(await openNodeSqliteStorage(join(home, "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
 		await commit(async (tx) => {
 			const { agents } = await tx.doc(Agents);
-			for (const id of [lead, copy]) agents[id] ??= { id, name: id, description: "", color: "blue", model: null, thinkingLevel: null, instructions: "", access: "ask", cwd: null, delegates: [], maxTurns: null, createdAt: id === lead ? 1 : 2, variables: id === lead ? structuredClone(names) : [] };
+			for (const id of [lead, copy]) agents[id] ??= blank(id, id === lead ? structuredClone(names) : [], id === lead ? 1 : 2);
 		});
 		await refresh();
 		feature = variables({ meta: () => ({ agentId: lead }) } as unknown as Host, { harness: () => db, context: () => context, agents: () => agents, log: (...parts: unknown[]) => { logs.push(parts); } } as unknown as Engine, new VariableValues(objects));
@@ -71,7 +76,16 @@ async function fixture(t: TestContext, names: AgentVariable[] = profile, raw: Re
 	const read = (names: string[], id = lead) => commit((tx) => variableRevisionsIn(tx, id, names));
 	const prepare = (names: string[], id = lead) => prepareVariableValues(id, names);
 	const now = (names: string[], id = lead) => variableRevisionsNow(id, names);
-	return { restart, refresh, request, read, prepare, now, items, calls, objects, store, logs,
+	return { home, restart, refresh, request, read, prepare, now, items, calls, objects, store, logs,
+		/** As agents.delete's commit with `undefined`; else a new profile, as agents.save gives a new agent of that id. */
+		setProfile: async (id: string, variables: AgentVariable[] | undefined) => {
+			await commit(async (tx) => {
+				const { agents } = await tx.doc(Agents);
+				if (variables === undefined) delete agents[id];
+				else agents[id] = blank(id, variables, 3);
+			});
+			await refresh();
+		},
 		dup: () => feature.agentDuplicated!(lead, copy), forget: (id: string) => feature.deletingAgent!(id), stamp: () => db.snapshot(StampDoc, context),
 		profileBytes: async (id: string) => JSON.stringify((await db.snapshot(Agents, context))?.agents[id]),
 		dropStamp: () => commit((tx) => tx.retireDoc(StampDoc)),
@@ -407,3 +421,36 @@ test("copy has its own marker, forget removes it, and MCP writes stay unchanged"
 	await mcp.set("mcp-variables/server", A, a);
 	assert.deepEqual(f.items.get("mcp-variables/server"), { [A]: a });
 });
+
+// #1756: an agent of no project takes the id its name makes, so an agent made after one was deleted can be given its id,
+// and with it its Keychain item. A database restored from before the deletion brings the older profile back, its names
+// marked set, while the item holds the newer agent's values. Commands, a check's launch and a copy must not be given
+// them, and the newer agent's value must stay kept. A todo until values are bound to more than a reusable id.
+for (const variant of ["never stamped", "stamped", "deletion clean-up failed"] as const) {
+	test(`a restored older profile does not take the values of a newer agent given its id (${variant})`, { todo: "#1756: values are found by the agent's id alone" }, async (t) => {
+		const f = await fixture(t), newer = "stand-in-newer-agent-secret";
+		if (variant === "stamped") { await f.prepare([A]); assert.ok(await f.prepare([A])); }
+		const folder = join(f.home, "backups");
+		mkdirSync(folder);
+		const backup = await createBackup(f.home, folder);
+		await f.setProfile(lead, undefined);
+		if (variant === "deletion clean-up failed") {
+			const remove = f.objects.delete;
+			f.objects.delete = async () => { throw new Error("stand-in removal refused"); };
+			try { await assert.rejects(f.forget(lead), /could not be removed/); } finally { f.objects.delete = remove; }
+		} else await f.forget(lead);
+		await f.setProfile(lead, []);
+		await f.request("set", A, newer);
+		await f.restart(() => restoreBackup(f.home, backup));
+		assert.deepEqual(agents[lead]?.variables?.map(({ name }) => name), [A, B, U], "the older profile is back");
+		const commands = (await agentVariables(1))[A];
+		await f.prepare([A]); // A first preparation may repair; the second is what a check launches with.
+		const launch = (await f.prepare([A]))?.get(A)?.value;
+		await f.dup(); await f.refresh();
+		await copyAgentValues(lead, copy, [A]);
+		const copied = f.items.get(variablesAccount(copy))?.[A];
+		const kept = [...f.items.values()].some((item) => item[A] === newer);
+		assert.deepEqual({ commands: commands === newer, launch: launch === newer, copied: copied === newer, kept },
+			{ commands: false, launch: false, copied: false, kept: true });
+	});
+}
