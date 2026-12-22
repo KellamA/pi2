@@ -15,6 +15,7 @@ import { validateComputer } from "./computer.ts";
 import type { Host } from "./extensions.ts";
 import type { AgentSaveOptions, FeatureParts } from "./features.ts";
 import { agents } from "./indexes.ts";
+import { Memory } from "./knowledge.ts";
 import { projectAgentFolder, projectAgentTeamFolder } from "./projectagents.ts";
 import { Projects } from "./projects.ts";
 import { folderOfferedTo, ONLY_ON_THE_MAC } from "./answers.ts";
@@ -24,9 +25,10 @@ import { SECRET_HIDDEN } from "./secrets.ts";
 import { validateReferenceFiles } from "./reference.ts";
 import { type Params, text } from "./requests.ts";
 import { type CommandRule, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
+import { Schedules } from "./schedules.ts";
 import { validateScheduleSettings } from "./selfschedule.ts";
 import { BY_APPROVAL, changedBy, listChange, ruleKey, ruleShown, settingsChanged, settingsLine } from "./settingslog.ts";
-import { ACCESS_LEVELS, type AgentProfile, Agents, type ModelRef } from "./state.ts";
+import { ACCESS_LEVELS, type AgentProfile, Agents, Library, type ModelRef, starterAgents } from "./state.ts";
 import { THINKING_LEVELS } from "./thinkingretry.ts";
 import { inRepository, madeWorktrees } from "./worktrees.ts";
 
@@ -87,6 +89,15 @@ async function checkedIn(ask: (feature: FeatureParts) => Promise<string | undefi
 	}
 }
 
+/**
+ * Whether `stored`, the agent of the id in the commit that saves it, is still `began`, the one the save began with
+ * (#1765): made at the same time, and of the same incarnation. One that had none may have been given its own since, as
+ * variables.ts first records anything for it; so may another agent given the id, which only an id `agents.delete` retired
+ * can be, so with the id retired that is refused.
+ */
+const stillTheAgent = (began: AgentProfile, stored: AgentProfile, retired: boolean): boolean =>
+	stored.createdAt === began.createdAt && (stored.incarnation === began.incarnation || (began.incarnation === undefined && !retired));
+
 /** A text a mask made, which a phone may send back only for the folder it stands for, never as a folder of its own. */
 const shownMasked = (path: string) => path.includes(KEY_HIDDEN) || path.includes(SECRET_HIDDEN);
 
@@ -127,6 +138,59 @@ function copiedSettings(original: AgentProfile, cwd: string | null, id: string):
 }
 
 /**
+ * The ids a new template may not be given as its name's slug (#1765), read in its commit: every agent's, every id
+ * `agents.delete` retired, and every id something kept still names, as one deleted before the record of retired ids
+ * came may be: a conversation's agent or carried copy (deleted conversations too), a schedule's, an agent's notes, the
+ * template or maker an agent records, and carrying over's records. Another agent given such an id would take over what
+ * names it. Only documents that exist are read, and nothing is created.
+ */
+async function takenIds(tx: Tx, doc: { agents: Record<string, AgentProfile>; retired?: string[] }): Promise<Set<string>> {
+	const taken = new Set<string>([...Object.keys(doc.agents), ...(doc.retired ?? [])]);
+	const add = (id: unknown) => { if (typeof id === "string") taken.add(id); };
+	for (const agent of Object.values(doc.agents)) {
+		add(agent.template?.id);
+		add(agent.madeBy?.agentId);
+		for (const other of agent.delegates ?? []) add(other);
+	}
+	for (const meta of Object.values((await tx.existingDoc(Library))?.conversations ?? {})) {
+		add(meta.agentId);
+		add(meta.projectAgentId);
+	}
+	for (const schedule of Object.values((await tx.existingDoc(Schedules))?.schedules ?? {})) {
+		add(schedule.agentId);
+		add(schedule.projectAgentId);
+		add(schedule.createdBy?.agentId);
+	}
+	for (const id of Object.keys((await tx.existingDoc(Memory))?.agents ?? {})) add(id);
+	const carry = (await tx.existingDoc(Projects))?.carry;
+	// Keyed by project and template, a space between them; the project's id has none.
+	for (const [pair, copyId] of Object.entries(carry?.copies ?? {})) {
+		add(pair.slice(pair.indexOf(" ") + 1));
+		add(copyId);
+	}
+	for (const queued of carry?.secrets ?? []) {
+		add(queued.templateId);
+		add(queued.copyId);
+	}
+	return taken;
+}
+
+/**
+ * The starters, made in `tx` while the Agents document holds no agent: on a first launch as atlas, forge and scout, and
+ * once every agent was deleted or the list of agents lost, under no id `takenIds` names (#1765). An id a conversation,
+ * a schedule, notes or a record still names, or `agents.delete` retired, may be an earlier agent's whose work is kept:
+ * a starter given it would take that work over. The work is left as it is, naming its id and run as no one, readable
+ * and moved by nothing. Answers the starters made, none while any agent is there.
+ */
+export async function makeStarters(tx: Tx, now: number): Promise<AgentProfile[]> {
+	const doc = await tx.doc(Agents);
+	if (Object.keys(doc.agents).length > 0) return [];
+	const starters = starterAgents(now, await takenIds(tx, doc));
+	for (const agent of starters) doc.agents[agent.id] = agent;
+	return starters;
+}
+
+/**
  * `saveAgent`, also giving the agent as stored before the save (undefined for a new one) and after, for the log (#1155).
  * `within` runs last in the save's own commit, with the agent's id (`agents.duplicate`'s check of the copy).
  */
@@ -139,7 +203,9 @@ async function saveAgentAsWas(
 	let input = given;
 	let name = typeof input?.name === "string" ? input.name.trim() : "";
 	if (input === undefined || name === "") throw new Error("Give the agent a name");
-	if (input.id !== undefined && agents[input.id] === undefined) throw new Error(`Unknown agent: ${input.id}`);
+	// The agent the save is for, as it begins, before anything is awaited: the commit saves that one or none (#1765).
+	const began = input.id === undefined ? undefined : agents[input.id];
+	if (input.id !== undefined && began === undefined) throw new Error(`Unknown agent: ${input.id}`);
 	// The project it is in: a new one's as the engine makes it, never as the app sends it (docs/projects.md, 3.3).
 	const project = input.id === undefined ? options.project : agents[input.id]?.projectId;
 	const member = options.copyOf ?? input.id;
@@ -231,6 +297,11 @@ async function saveAgentAsWas(
 	// In the caller's commit when it gives one (a change an agent makes through a tool, recorded with it: changes.ts).
 	const write = async (tx: Tx) => {
 		const doc = await tx.doc(Agents);
+		// Deleted since the save began, or its id another agent's now (#1765): nothing is saved, so no edit puts an agent back
+		// at an id its delete retired.
+		if (began !== undefined && !(Object.hasOwn(doc.agents, id) && stillTheAgent(began, doc.agents[id]!, doc.retired?.includes(id) === true))) {
+			throw new Error(`Unknown agent: ${id}`);
+		}
 		if (input.id === undefined) {
 			const base = name;
 			const taken = () => Object.values(doc.agents).some((other) => other.projectId === project && other.name.toLowerCase() === name.toLowerCase());
@@ -239,9 +310,12 @@ async function saveAgentAsWas(
 			} else if (taken()) throw new Error(`There is already an agent called ${name}`);
 			const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "agent";
 			// A deleted copy may still own conversations, schedules and worktrees. Never reuse its identity; nor a project
-			// agent's, whose name another project's agents may have too.
-			id = copiedRules === undefined && project === undefined ? slug : `${slug}-${randomUUID()}`;
-			for (let n = 2; doc.agents[id] !== undefined; n++) id = `${slug}-${n}`;
+			// agent's, whose name another project's agents may have too. A template takes its name's slug only while no agent
+			// has it, none had it (deleted, #1765) and nothing kept still names it; else the next number that is as free.
+			const bySlug = copiedRules === undefined && project === undefined;
+			const named = bySlug ? await takenIds(tx, doc) : undefined;
+			id = bySlug ? slug : `${slug}-${randomUUID()}`;
+			for (let n = 2; doc.agents[id] !== undefined || named?.has(id) === true; n++) id = `${slug}-${n}`;
 			agent.id = id;
 			agent.name = name;
 			agent.delegates = agent.delegates.filter((other) => other !== id);
@@ -438,8 +512,15 @@ export const agentRequests: Record<string, (params: Params, client?: Client) => 
 			// In the delete's own commit: a lead of a team is refused, a member leaves its team (15.3).
 			await checkedIn((feature) => feature.agentDeletingIn?.(tx, id));
 			const doc = await tx.doc(Agents);
+			const template = doc.agents[id]?.projectId === undefined;
 			delete doc.agents[id];
+			// Again in the commit (#1765): two deletes at once each saw another template left, and a list with no agent has the
+			// starters made again at the next start.
+			if (template && !Object.values(doc.agents).some((agent) => agent.projectId === undefined)) throw new Error("Keep at least one agent");
 			for (const other of Object.values(doc.agents)) other.delegates = other.delegates.filter((d) => d !== id);
+			// Retired in the same commit (#1765): its conversations, schedules and notes keep naming it, and a new agent made by
+			// the same name must not take them over.
+			if (!(doc.retired ?? []).includes(id)) doc.retired = [...(doc.retired ?? []), id];
 		}, context);
 		// What features keep for it outside its profile (its variables' values in the Keychain) goes only once the agent is
 		// gone: a refused delete keeps both. A clean-up that fails leaves at worst a value no agent has, said in the log.

@@ -250,7 +250,15 @@ export const Library = defineDoc<{ conversations: Record<string, Meta> }>({
 	checkpointWhen: () => true,
 });
 
-export const Agents = defineDoc<{ agents: Record<string, AgentProfile> }>({
+export const Agents = defineDoc<{
+	agents: Record<string, AgentProfile>;
+	/**
+	 * Every id `agents.delete` took off an agent, added in the delete's own commit (#1765): no new agent is given one again,
+	 * since old conversations, schedules, notes and records may still name it (`agents.save`, `takenIds` in
+	 * agentrequests.ts). Absent in a document no engine since has deleted from; an older engine reads past it.
+	 */
+	retired?: string[];
+}>({
 	kind: "pi2.agents",
 	version: 1,
 	scope: "session",
@@ -258,8 +266,14 @@ export const Agents = defineDoc<{ agents: Record<string, AgentProfile> }>({
 	checkpointWhen: () => true,
 });
 
-/** In the commit that makes them, as on a first launch or once the agents are gone: each a new incarnation of its id. */
-export function starterAgents(now: number): AgentProfile[] {
+/**
+ * In the commit that makes them, as on a first launch or once the agents are gone: each a new incarnation of its id.
+ * `taken`: ids none may be given (#1765), as `makeStarters` in agentrequests.ts reads them once every agent was deleted
+ * or the list of agents lost, when what was kept may still name a starter's id: that starter takes its id and the next
+ * number free, as a template the person makes does, and Atlas hands work to the ids Scout and Forge were given. With
+ * nothing taken, as on a first launch, they are atlas, forge and scout.
+ */
+export function starterAgents(now: number, taken: ReadonlySet<string> = new Set()): AgentProfile[] {
 	const base = { model: null, thinkingLevel: null, cwd: null, maxTurns: null };
 	const starters: AgentProfile[] = [
 		{
@@ -296,7 +310,18 @@ export function starterAgents(now: number): AgentProfile[] {
 			createdAt: now + 2,
 		},
 	];
-	return starters.map((agent) => ({ ...agent, incarnation: randomUUID() }));
+	const given = new Map<string, string>();
+	for (const { id } of starters) {
+		let free = id;
+		for (let n = 2; taken.has(free); n++) free = `${id}-${n}`;
+		given.set(id, free);
+	}
+	return starters.map((agent) => ({
+		...agent,
+		id: given.get(agent.id)!,
+		delegates: agent.delegates.map((other) => given.get(other) ?? other),
+		incarnation: randomUUID(),
+	}));
 }
 
 // ---- Inbox: approvals and questions a run is waiting on

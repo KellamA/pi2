@@ -2215,10 +2215,11 @@ try {
 		assert.ok(outcome.asked !== null && outcome.asked.rule !== undefined, "asks again, offering the rule again");
 		await client.call("agents.delete", { id: tester });
 		await client.until("tester deleted", () => !client.agents.some((x) => x.id === tester));
-		await client.call("agents.save", { agent: { name: "Tester", access: "ask" } });
-		await client.until("tester again", () => client.agents.some((x) => x.id === tester));
-		assert.equal(rulesOf(tester).length, 0, "a new agent of the same name starts with no rules");
-		for (const id of [lead, tester, smith]) await client.call("agents.delete", { id });
+		const { id: testerAgain } = await client.call("agents.save", { agent: { name: "Tester", access: "ask" } });
+		assert.notEqual(testerAgain, tester, "a new agent of the same name never takes a deleted one's id (#1765)");
+		await client.until("tester again", () => client.agents.some((x) => x.id === testerAgain));
+		assert.equal(rulesOf(testerAgain).length, 0, "a new agent of the same name starts with no rules");
+		for (const id of [lead, testerAgain, smith]) await client.call("agents.delete", { id });
 		rmSync(project, { recursive: true, force: true });
 		rmSync(elsewhere, { recursive: true, force: true });
 		step("rules: removing a rule makes the command ask again; deleting the agent deletes its rules");
