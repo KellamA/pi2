@@ -9,11 +9,19 @@
 //   a folder has one project at most and `projects.create` refuses a second;
 // - the folder of every agent not removed (templates and projects' agents), as the person set it;
 // - the folder of each of the RECENT_CONVERSATIONS newest conversations the person started (not a sub-chat, not a
-//   chat, not deleted), as it works now: set when it was made, or changed in its settings.
+//   chat, not deleted), as it works now: set when it was made, or changed in its settings. Not one pi² made a
+//   worktree for, by its record of that worktree, whatever the path says, even once the worktree or the conversation
+//   moved; a record that is there but damaged lets no conversation lend (#1254). Its folder is still offered when
+//   something else lends it.
 // A deleted project lends none of these, through itself, its agents or its conversations. Never a folder's contents,
 // never a parent of one, never a folder that is not there now, never the data folder or anything in it (pi²'s own
-// worktrees among them) or the scratch folders, by the path as used or once links are followed, nor a folder that
-// holds either (the home folder, `~/Library`, `/`), and never one whose path holds something shaped like a key, which
+// worktrees among them) or the scratch folders, nor a worktree pi²'s record names wherever it now is, by the path as
+// used, once links are followed, or anywhere on the way between (`realOutside`): each path used is followed a name at a
+// time, every link where it is met, and one whose way passes through any of those lends nothing (another name for the
+// worktrees' folder, then a link out on a branch; a chain of links into one; so too a fork of a managed conversation,
+// which takes its folder from the conversation it was forked from but has no record of its own, #1254), nor one whose
+// way cannot be told. Never a folder that holds the data folder or a scratch folder (the home folder, `~/Library`,
+// `/`), though a way may pass through one; and never one whose path holds something shaped like a key, which
 // the masks of 5.7 would change (the phone could not send it back). Folders no project has come first, the one used last first; then those of projects, the same way.
 // Every string of the answer is masked again on its way to a phone (remote.ts, `forDevice`), as everything sent to one
 // is. The answer a device was sent is kept for that device alone (remote.ts and answers.ts, `offeredToDevice`), and its
@@ -43,12 +51,16 @@
 // - Each conversation's folder, read from its AgentDoc once and then kept up to date from the documents' commits: a
 //   commit that changes the AgentDoc gives the new one, a retirement or a copy forgets it, and a read a commit
 //   overtook is not kept.
+// - Which conversations pi² made a worktree for, read from its record once and then kept up to date from its commits,
+//   as each conversation's folder is.
 // - The last answer of `projects.folders`, for OFFERED_MS, while what it was made of is the same: the folders used
-//   (projects', agents' and the recent conversations', each with when) and the projects' names and repositories, all
-//   in memory. A project deleted or renamed, an agent removed, a conversation deleted, moved or used, and the key
-//   differs. Before it is given again, each folder used that it offers is checked to have the real path it had, and
-//   each folder it offers to be a folder still (a system call each): one gone, moved behind a link, or a link pointed
-//   elsewhere makes it read everything again. What can be stale is only a repository's name read from `.git/config`,
+//   (projects', agents' and the recent conversations' but those pi² made a worktree for, each with when), the
+//   worktrees' folders the record names, and the projects' names and repositories, all in memory. A project deleted or
+//   renamed, an agent removed, a conversation deleted, moved or used, a worktree made or removed, and the key differs.
+//   Before it is given again, each folder used that it offers is followed again on its way (`realOutside`) and checked
+//   to have the real path it had, and each folder it offers to be a folder still (a few system calls each): one gone,
+//   moved behind a link, a link pointed elsewhere, or a way that now passes through pi²'s folders though it ends where
+//   it did, makes it read everything again. What can be stale is only a repository's name read from `.git/config`,
 //   for OFFERED_MS.
 // - The files each conversation links to, by its folder and its newest entry: entries never change once committed, so
 //   while the newest is the same, so is what the transcript links to. A new entry, or another folder, reads the
@@ -72,7 +84,7 @@ import { wireReadFolderOffers } from "./reach.ts";
 import { scratchRoot } from "./scratch.ts";
 import { type AgentProfile, Agents, Library, type Meta } from "./state.ts";
 import { toItem } from "./transcript.ts";
-import { allWorktrees } from "./worktrees.ts";
+import { allWorktrees, WORKTREES_KIND, worktreeRecord, worktreeRecordIn } from "./worktrees.ts";
 
 /** The most folders offered at once. */
 export const MAX_FOLDERS = 50;
@@ -86,6 +98,9 @@ export const OFFERED_MS = 5_000;
 export const LINKED_KEPT = 32;
 /** How many files a device may be shown in a minute (#902): a person tapping links, never a script reading a folder. */
 export const PREVIEWS_PER_MINUTE = 30;
+/** The most links followed, and names gone through, working out the way of one folder used (#1254): past it, it lends none. */
+export const MAX_LINKS = 32;
+export const MAX_NAMES = 128;
 
 // What a phone is told, and why.
 export const NOT_OFFERED = "That folder is not one your Mac offers for a new project. Choose one it offers, or make the project on the Mac.";
@@ -122,6 +137,10 @@ type Kept = {
 	cwds: Map<number, string | null>;
 	/** The reads of a conversation's AgentDoc under way: a commit to it marks them overtaken, and they are not kept. */
 	reading: Map<number, Set<{ overtaken: boolean }>>;
+	/** What pi²'s record of the worktrees it made says, kept up to date from its commits; undefined until read. */
+	managed?: Managed;
+	/** The reads of that record under way: a commit to it marks them overtaken, and they are not kept. */
+	readingManaged: Set<{ overtaken: boolean }>;
 	/** The last answer, what it was made of, and the folders used that it offers, each by the real path it had then. */
 	offered?: { key: string; at: number; folders: OfferedFolder[]; sources: [string, string][] };
 	/** By conversation, the files its transcript links to, as of its newest entry, read with its folder then. */
@@ -142,11 +161,18 @@ const cwdIn = (doc: unknown): string | null => {
  */
 export function keepFolders(engine: Engine, now: () => number = Date.now): void {
 	if (kept.has(engine)) return;
-	const state: Kept = { now, cwds: new Map(), reading: new Map(), linked: new Map() };
+	const state: Kept = { now, cwds: new Map(), reading: new Map(), readingManaged: new Set(), linked: new Map() };
 	kept.set(engine, state);
 	engine.harness().observeCommits({
 		advance: ({ changes }) => {
 			for (const change of changes) {
+				if ((change.type === "document" || change.type === "document.copy") && change.record.kind === WORKTREES_KIND) {
+					for (const read of state.readingManaged) read.overtaken = true;
+					// The whole record as committed; one retired or copied, or a change without its value, is read again when asked
+					// for, never taken for none.
+					state.managed = change.type === "document" && change.kind === "change" && change.value !== undefined ? managedIn(change.value) : undefined;
+					continue;
+				}
 				if ((change.type !== "document" && change.type !== "document.copy") || change.record.kind !== AGENT_DOC || change.conversationId === undefined) continue;
 				const id = Number(change.conversationId);
 				for (const read of state.reading.get(id) ?? []) read.overtaken = true;
@@ -158,6 +184,42 @@ export function keepFolders(engine: Engine, now: () => number = Date.now): void 
 		// Nothing more is seen of the documents, so nothing kept could be trusted.
 		end: () => void kept.delete(engine),
 	});
+}
+
+/**
+ * What pi²'s record of the worktrees it made says (#1254): the conversations it made one for, by id, or "all" when the
+ * record is there but damaged, so that a damaged record never reads as one naming none; and each worktree's folder.
+ */
+type Managed = { ids: ReadonlySet<string> | "all"; folders: string[] };
+
+/** What the record as stored says: undefined is no record, so no worktree. */
+const managedIn = (doc: unknown): Managed => {
+	if (doc === undefined) return { ids: new Set(), folders: [] };
+	const conversations = doc !== null && typeof doc === "object" ? (doc as { conversations?: unknown }).conversations : undefined;
+	if (conversations === null || typeof conversations !== "object" || Array.isArray(conversations)) return { ids: "all", folders: [] };
+	const folders: string[] = [];
+	for (const worktree of Object.values(conversations)) {
+		const path = worktree !== null && typeof worktree === "object" ? (worktree as { path?: unknown }).path : undefined;
+		if (typeof path === "string" && path.startsWith("/")) folders.push(path);
+	}
+	return { ids: new Set(Object.keys(conversations)), folders };
+};
+
+/** Whether conversation `id` may lend its folder: not when pi² made a worktree for it, nor when the record is damaged. */
+const lends = (managed: Managed, id: string) => managed.ids !== "all" && !managed.ids.has(id);
+
+/** What pi²'s record of its worktrees says: kept, or read from the record and kept unless a commit overtook the read. */
+async function managedOf(engine: Engine, keeping: Kept | undefined): Promise<Managed> {
+	if (keeping?.managed !== undefined) return keeping.managed;
+	const read = { overtaken: false };
+	keeping?.readingManaged.add(read);
+	try {
+		const managed = managedIn(await worktreeRecord(engine.harness(), engine.context()));
+		if (keeping !== undefined && !read.overtaken) keeping.managed = managed;
+		return managed;
+	} finally {
+		keeping?.readingManaged.delete(read);
+	}
 }
 
 /** Conversation `id`'s folder: kept, or read from its AgentDoc and kept unless a commit overtook the read. */
@@ -184,9 +246,12 @@ async function folderOf(engine: Engine, id: number, keeping: Kept | undefined): 
  * Whether what an answer offered is still as it was: each folder used that it offers has the real path it had then (a
  * folder moved behind a link, or a link pointed elsewhere, has not), and each folder it offers is still a folder.
  */
-function stillThere(last: NonNullable<Kept["offered"]>): boolean {
+function stillThere(last: NonNullable<Kept["offered"]>, ways: readonly string[]): boolean {
 	try {
-		return last.sources.every(([path, found]) => real(path) === found) && last.folders.every((folder) => statSync(folder.path).isDirectory());
+		return (
+			last.sources.every(([path, found]) => real(path) === found && realOutside(path, ways) === found) &&
+			last.folders.every((folder) => statSync(folder.path).isDirectory())
+		);
 	} catch {
 		return false;
 	}
@@ -257,20 +322,76 @@ function usedFolders(all: Project[], agents: AgentProfile[], conversations: Reco
 }
 
 /**
+ * pi²'s own folders, each as given and by its real path: `own`, the data folder and the scratch folders, which no folder
+ * offered is in or holds; and `ways`, those and the worktrees pi²'s record names wherever they are now, which no folder
+ * used may pass through on its way (#1254).
+ */
+function privateFolders(home: string, worktrees: readonly string[]) {
+	const given = [home, scratchRoot(home)];
+	const own = [...given, ...given.map((folder) => real(folder) ?? folder)];
+	return { own, ways: [...own, ...worktrees, ...worktrees.map((folder) => real(folder) ?? folder)] };
+}
+
+/**
+ * `path`'s real path, worked out a name at a time from `/`, each link followed where it is met, as the system does; or
+ * null when any place on its way is in one of `ways` (pi²'s own folders), or the way cannot be told: a name missing or
+ * unreadable, more than MAX_LINKS links or MAX_NAMES names (#1254). Each place is taken by its real path, so one of
+ * pi²'s folders reached by another name, a chain of links into one, or a link out of one, is found wherever on the way
+ * it is; passing through a folder that only holds one of them (the home folder) is no matter.
+ */
+export function realOutside(path: string, ways: readonly string[]): string | null {
+	if (!path.startsWith("/")) return null;
+	const inside = (place: string) => ways.some((folder) => within(place, folder));
+	const pending = path.split("/").reverse();
+	let at = "/";
+	let links = 0;
+	let names = 0;
+	while (pending.length > 0) {
+		const name = pending.pop()!;
+		if (name === "") continue;
+		if (++names > MAX_NAMES) return null;
+		if (name === ".") continue;
+		// `at` is a real path, so its parent is one too, and was passed on the way to it.
+		if (name === "..") {
+			at = dirname(at);
+			continue;
+		}
+		const next = at === "/" ? `/${name}` : `${at}/${name}`;
+		try {
+			if (lstatSync(next).isSymbolicLink()) {
+				if (++links > MAX_LINKS || inside(next)) return null;
+				const target = readlinkSync(next);
+				if (target.startsWith("/")) at = "/";
+				pending.push(...target.split("/").reverse());
+				continue;
+			}
+		} catch {
+			return null;
+		}
+		// By its real path, which also gives a name written in another case as the folder's own.
+		const found = real(next);
+		if (found === null || inside(found)) return null;
+		at = found;
+	}
+	return inside(at) ? null : at;
+}
+
+/**
  * The folders to offer from what was used, each by its real path, in the order to show them, at most MAX_FOLDERS; with
  * the real path each folder used had, and the projects by their folders' real paths.
  */
-function chosenFolders(home: string, used: Map<string, number>, projects: Project[]) {
-	const given = [home, scratchRoot(home)];
-	const own = [...given, ...given.map((folder) => real(folder) ?? folder)];
+function chosenFolders(home: string, used: Map<string, number>, projects: Project[], worktrees: readonly string[]) {
+	const { own, ways } = privateFolders(home, worktrees);
 	const byReal = new Map<string, number>();
 	const resolved = new Map<string, string>();
 	for (const [path, at] of used) {
 		const found = real(path);
 		// Never in pi²'s own folders, nor holding one (the home folder, `~/Library`, `/`): by the path as used, and once
-		// links are followed, since a folder in one can be a link out (a managed worktree's subfolder, #1464).
+		// links are followed, since a folder in one can be a link out (a managed worktree's subfolder, #1464); nor by a way
+		// that passes through one, or a worktree pi² made, or cannot be told (#1254). Each path used is judged by itself, so
+		// a folder another path reaches safely is still offered by that one.
 		const mine = (one: string) => own.some((folder) => within(one, folder) || within(folder, one));
-		if (found === null || mine(path) || mine(resolve(path)) || mine(found) || maskKeys(found) !== found) continue;
+		if (found === null || mine(path) || mine(resolve(path)) || mine(found) || realOutside(path, ways) !== found || maskKeys(found) !== found) continue;
 		try {
 			if (!statSync(found).isDirectory()) continue;
 		} catch {
@@ -287,8 +408,9 @@ function chosenFolders(home: string, used: Map<string, number>, projects: Projec
 
 /**
  * The paths `offeredFolders` would offer at this moment, read inside the commit `tx` that is about to let an agent read
- * a folder a paired phone added or allowed (#1464 and its security read): the projects, the agents, the library and
- * each recent conversation's folder all from that commit's own documents, so the whole set is worked out from one view
+ * a folder a paired phone added or allowed (#1464 and its security read): the projects, the agents, the library, pi²'s
+ * record of the worktrees it made (read without making it) and each recent conversation's folder all from that
+ * commit's own documents, so the whole set is worked out from one view
  * and from all of it, never from what is kept between requests nor from the last answer; each folder used is resolved
  * again on the disk. Only reads through `tx` are awaited: the caller checks and writes after it with nothing awaited.
  */
@@ -298,8 +420,11 @@ export async function offeredIn(tx: Tx, home: string | undefined = wired?.home):
 	const agents = Object.values((await tx.doc(Agents)).agents);
 	const { conversations } = await tx.doc(Library);
 	const { used, use, projects, started } = usedFolders(all, agents, conversations);
-	for (const [id, meta] of started) use(cwdIn(await tx.doc(AgentDoc, Number(id) as unknown as ConversationId)), meta.updatedAt);
-	return new Set(chosenFolders(home, used, projects).paths);
+	const managed = managedIn(await worktreeRecordIn(tx));
+	for (const [id, meta] of started) {
+		if (lends(managed, id)) use(cwdIn(await tx.doc(AgentDoc, Number(id) as unknown as ConversationId)), meta.updatedAt);
+	}
+	return new Set(chosenFolders(home, used, projects, managed.folders).paths);
 }
 
 /** The folders the Mac offers a phone for a new project now, in the order to show them (see the top of this file). */
@@ -307,7 +432,8 @@ export async function offeredFolders(engine: Engine | undefined = wired): Promis
 	if (engine === undefined) return [];
 	const { used, use, projects, started } = usedFolders(Object.values(allProjects()), Object.values(engine.agents()), engine.library().conversations);
 	const keeping = kept.get(engine);
-	for (const [id, meta] of started) use(await folderOf(engine, Number(id), keeping), meta.updatedAt);
+	const managed = await managedOf(engine, keeping);
+	for (const [id, meta] of started) if (lends(managed, id)) use(await folderOf(engine, Number(id), keeping), meta.updatedAt);
 	// Folders of conversations no longer among the newest are forgotten now and then: read again should they come back.
 	if (keeping !== undefined && keeping.cwds.size > 2 * RECENT_CONVERSATIONS) {
 		const recent = new Set(started.map(([id]) => Number(id)));
@@ -317,13 +443,20 @@ export async function offeredFolders(engine: Engine | undefined = wired): Promis
 	// and each folder it offers is still a folder.
 	const key = JSON.stringify([
 		[...used],
+		managed.folders,
 		projects.filter((project) => project.folder !== null).map((project) => [project.folder, project.name, project.repository?.owner ?? null, project.repository?.name ?? null]),
 	]);
 	const last = keeping?.offered;
-	if (keeping !== undefined && last !== undefined && last.key === key && keeping.now() - last.at < OFFERED_MS && stillThere(last)) {
+	if (
+		keeping !== undefined &&
+		last !== undefined &&
+		last.key === key &&
+		keeping.now() - last.at < OFFERED_MS &&
+		stillThere(last, privateFolders(engine.home, managed.folders).ways)
+	) {
 		return last.folders.map((folder) => ({ ...folder }));
 	}
-	const { paths, resolved, projectOf } = chosenFolders(engine.home, used, projects);
+	const { paths, resolved, projectOf } = chosenFolders(engine.home, used, projects, managed.folders);
 	const offered = paths.map((path) => {
 		const project = projectOf.get(path);
 		const repository = project?.repository != null ? `${project.repository.owner}/${project.repository.name}` : repositoryOf(path);

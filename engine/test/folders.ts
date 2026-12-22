@@ -26,6 +26,7 @@ import {
 	linkPath,
 	linkTargets,
 	MAX_FOLDERS,
+	MAX_NAMES,
 	MAX_PREVIEW,
 	MISSING,
 	NO_FOLDER,
@@ -215,7 +216,8 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 			},
 		}),
 		context: () => ({}) as never,
-		harness: () => ({ snapshot: async (_doc: unknown, id: number) => ({ cwd: cwds[String(id)] ?? null }) }) as never,
+		// pi²'s record of the worktrees it made: none here (a record that is there but damaged would let no conversation lend).
+		harness: () => ({ snapshot: async (doc: unknown, id: number) => (doc === AgentDoc ? { cwd: cwds[String(id)] ?? null } : undefined) }) as never,
 	} as unknown as Engine;
 	const offered = (await offeredFolders(offering)).map((folder) => folder.path);
 	assert.deepEqual(offered, [top, agentFolder], "a top-level conversation's and an agent's, the one used last first");
@@ -263,7 +265,9 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 		library: () => ({ conversations }),
 		context: () => ({}),
 		harness: () => ({
-			snapshot: async (_doc: unknown, id: number) => {
+			snapshot: async (doc: unknown, id: number) => {
+				// pi²'s record of the worktrees it made, here none: read once, then kept from its commits.
+				if (doc !== AgentDoc) return { conversations: {} };
 				snapshots++;
 				const cwd = cwds[String(id)];
 				const then = during;
@@ -291,6 +295,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 			if (definition === Library) return { conversations };
 			return { cwd: txCwds[String(id)] };
 		},
+		existingDoc: async () => undefined,
 	} as unknown as Tx;
 	const inCommit = async () => [...(await offeredIn(tx, standHome))];
 	assert.deepEqual(await inCommit(), [first, second, third], "in a commit, complete before anything was kept (#1464)");
@@ -455,15 +460,193 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 		agents: () => ({}),
 		library: () => ({ conversations }),
 		context: () => ({}),
-		harness: () => ({ snapshot: async (_doc: unknown, id: number) => ({ cwd: cwds[String(id)] }) }),
+		harness: () => ({ snapshot: async (doc: unknown, id: number) => (doc === AgentDoc ? { cwd: cwds[String(id)] } : undefined) }),
 	} as unknown as Engine;
 	const tx = {
 		doc: async (definition: unknown, id?: number) =>
 			definition === Projects ? { projects: {} } : definition === Agents ? { agents: {} } : definition === Library ? { conversations } : { cwd: cwds[String(id)] },
+		existingDoc: async () => undefined,
 	} as unknown as Tx;
 	assert.deepEqual((await offeredFolders(stand)).map((folder) => folder.path), [elsewhere], "what a phone is sent");
 	assert.deepEqual([...(await offeredIn(tx, standHome))], [elsewhere], "what is offered in a commit");
 	step("a folder in one of pi²'s managed worktrees that is a link out is not offered, to the picker nor in a commit");
+}
+
+{
+	// A conversation pi² made a worktree for lends no folder, to the picker nor in a commit, by pi²'s record of that
+	// worktree, whatever its path says (#1254, the second read of #1506): here one reached through another name for the
+	// worktrees' folder, then a link out on its branch, which a check of the path as used and once links are followed
+	// cannot tell from a folder outside pi²'s. A folder something else lends is offered still, and the record coming or
+	// going is followed at once, the picker's kept answer included. All in this test's own temporary folders.
+	const aliased = join(work, "aliased");
+	const [outsideFolder, second, third] = ["outside", "second", "third"].map((name) => join(aliased, name));
+	for (const folder of [outsideFolder, second, third]) mkdirSync(folder, { recursive: true });
+	const checkout = join(standHome, "worktrees", "repo-3", "branch");
+	mkdirSync(checkout, { recursive: true });
+	symlinkSync(outsideFolder, join(checkout, "linked"));
+	const alias = join(aliased, "another-name-for-worktrees");
+	symlinkSync(join(standHome, "worktrees"), alias);
+	const viaAlias = join(alias, "repo-3", "branch", "linked");
+	assert.equal(realpathSync(viaAlias), outsideFolder);
+	const meta = (updatedAt: number) => ({ title: "", createdAt: 0, updatedAt, access: "read" });
+	const conversations = { "1": meta(40), "2": meta(30), "3": meta(20) };
+	const cwds: Record<string, string> = { "1": viaAlias, "2": second, "3": third };
+	const record = (path: string) => ({ path, branch: "branch", repo: join(aliased, "repo"), origin: third, base: null, baseCommit: "0", createdAt: 0 });
+	let records: Record<string, unknown> = { "1": record(checkout), "2": record(checkout) };
+	// The second folder is an agent's too, used before the conversations: offered whatever conversation 2 lends.
+	const agents = { a: { id: "a", cwd: second, createdAt: 5 } };
+	let clock = 2_000_000;
+	let recordReads = 0;
+	let observer: { advance(publication: unknown, context: unknown): void } | undefined;
+	const stand = {
+		home: standHome,
+		agents: () => agents,
+		library: () => ({ conversations }),
+		context: () => ({}),
+		harness: () => ({
+			snapshot: async (doc: unknown, id: unknown) => (doc === AgentDoc ? { cwd: cwds[String(id)] } : (recordReads++, { conversations: records })),
+			observeCommits: (given: typeof observer) => {
+				observer = given;
+				return { detach() {} };
+			},
+		}),
+	} as unknown as Engine;
+	keepFolders(stand, () => clock);
+	const made: unknown[] = [];
+	const tx = {
+		doc: async (definition: unknown, id?: number) => {
+			if (definition === Projects) return { projects: {} };
+			if (definition === Agents) return { agents };
+			if (definition === Library) return { conversations };
+			if (definition === AgentDoc) return { cwd: cwds[String(id)] };
+			made.push(definition);
+			return { conversations: records };
+		},
+		existingDoc: async () => ({ conversations: records }),
+	} as unknown as Tx;
+	const picker = async () => (await offeredFolders(stand)).map((folder) => folder.path);
+	const inCommit = async () => [...(await offeredIn(tx, standHome))];
+	assert.deepEqual(await picker(), [third, second], "what a phone is sent: no managed conversation's, the agent's still");
+	assert.equal(recordReads, 1);
+	assert.deepEqual(await inCommit(), [third, second], "what is offered in a commit");
+	assert.deepEqual(made, [], "the record read in the commit without making it");
+	const worktreesCommit = (value: Record<string, unknown> | undefined) =>
+		observer!.advance(
+			{ seq: 1, changes: [value === undefined ? { type: "document", kind: "retire", record: { kind: "pi2.worktrees" } } : { type: "document", kind: "change", record: { kind: "pi2.worktrees" }, value: { conversations: value } }] },
+			{},
+		);
+	// Conversation 2's worktree removed: it lends its folder again, as it was used last, within the kept answer's life.
+	records = { "1": record(checkout) };
+	worktreesCommit(records);
+	assert.deepEqual(await picker(), [second, third], "a conversation whose worktree record went lends again at once");
+	assert.deepEqual(await inCommit(), [second, third]);
+	records = { "1": record(checkout), "2": record(checkout) };
+	worktreesCommit(records);
+	assert.deepEqual(await picker(), [third, second], "and lends none at once once it has one again");
+	assert.deepEqual(await inCommit(), [third, second]);
+	assert.equal(recordReads, 1, "the record kept from its commits");
+	// The record retired: read again, never taken for none.
+	worktreesCommit(undefined);
+	clock += 1;
+	assert.deepEqual(await picker(), [third, second], "a retired record is read again");
+	assert.equal(recordReads, 2);
+	assert.deepEqual(made, []);
+	step("a conversation pi² made a worktree for lends no folder to the picker nor in a commit, by its record, through another name for the worktrees' folder and a link out too; another source's folder is kept, and the record's changes are followed at once");
+}
+
+{
+	// A fork of a conversation pi² made a worktree for takes that conversation's folder, its AgentDoc copied as it stood at
+	// the fork (pi durable's `fork: "asOf"`), and pi²'s record names no worktree for the fork (#1254, the read of
+	// 1094891). So each folder used is judged by its whole way, a name at a time, to the picker, its kept answer and in a
+	// commit alike: a way through another name for the worktrees' folder or a chain of links to it, then a link out; one
+	// into a worktree the record names that was moved out of the data folder; one that cannot be told within MAX_NAMES.
+	// The same folder reached by an ordinary way (through this test's folder, which holds the data folder) is offered,
+	// and stops being so once that way passes through a worktree, its end the same. A damaged record lets no
+	// conversation lend. All in this test's own temporary folders.
+	const base = join(work, "ways");
+	const [outsideFolder, plain, moved, third] = ["outside", "plain", "moved", "third"].map((name) => join(base, name));
+	for (const folder of [outsideFolder, plain, moved, third]) mkdirSync(folder, { recursive: true });
+	const checkout = join(standHome, "worktrees", "repo-4", "branch");
+	mkdirSync(checkout, { recursive: true });
+	for (const folder of [checkout, plain, moved]) symlinkSync(outsideFolder, join(folder, "out"));
+	symlinkSync(join(standHome, "worktrees"), join(base, "alias"));
+	symlinkSync(join(base, "alias"), join(base, "chain-2"));
+	symlinkSync("chain-2", join(base, "chain-1"));
+	symlinkSync(plain, join(base, "hop"));
+	const viaAlias = join(base, "alias", "repo-4", "branch", "out");
+	const viaChain = join(base, "chain-1", "repo-4", "branch", "out");
+	const viaHop = join(base, "hop", "out");
+	const tooLong = `${plain}${"/.".repeat(MAX_NAMES)}`;
+	for (const path of [viaAlias, viaChain, viaHop]) assert.equal(realpathSync(path), outsideFolder);
+	assert.equal(realpathSync(tooLong), plain);
+	const meta = (updatedAt: number) => ({ title: "", createdAt: 0, updatedAt, access: "read" });
+	// 1 has the worktree, 2 and 3 are its forks; 6 had one that was moved out of the data folder, 5 is its fork, 7 a
+	// conversation set in a link out of it; 8's way is too long to tell.
+	const conversations: Record<string, unknown> = { "1": meta(90), "2": meta(80), "3": meta(70), "5": meta(60), "6": meta(50), "7": meta(40), "8": meta(30) };
+	const cwds: Record<string, string> = { "1": viaAlias, "2": viaAlias, "3": viaChain, "4": viaHop, "5": moved, "6": moved, "7": join(moved, "out"), "8": tooLong };
+	const record = (path: string) => ({ path, branch: "branch", repo: join(base, "repo"), origin: third, base: null, baseCommit: "0", createdAt: 0 });
+	const valid = { conversations: { "1": record(checkout), "6": record(moved) } };
+	let recordDoc: unknown = valid;
+	const agents = { a: { id: "a", cwd: third, createdAt: 5 } };
+	let clock = 3_000_000;
+	let observer: { advance(publication: unknown, context: unknown): void } | undefined;
+	const stand = {
+		home: standHome,
+		agents: () => agents,
+		library: () => ({ conversations }),
+		context: () => ({}),
+		harness: () => ({
+			snapshot: async (doc: unknown, id: unknown) => (doc === AgentDoc ? { cwd: cwds[String(id)] } : recordDoc),
+			observeCommits: (given: typeof observer) => {
+				observer = given;
+				return { detach() {} };
+			},
+		}),
+	} as unknown as Engine;
+	keepFolders(stand, () => clock);
+	const tx = {
+		doc: async (definition: unknown, id?: number) => {
+			if (definition === Projects) return { projects: {} };
+			if (definition === Agents) return { agents };
+			if (definition === Library) return { conversations };
+			if (definition === AgentDoc) return { cwd: cwds[String(id)] };
+			throw new Error("the record is not made in a commit");
+		},
+		existingDoc: async () => recordDoc,
+	} as unknown as Tx;
+	const picker = async () => (await offeredFolders(stand)).map((folder) => folder.path);
+	const inCommit = async () => [...(await offeredIn(tx, standHome))];
+	const both = async (expected: string[], why: string) => {
+		assert.deepEqual(await picker(), expected, `${why}: what a phone is sent`);
+		assert.deepEqual(await inCommit(), expected, `${why}: what is offered in a commit`);
+	};
+	await both([third], "no fork's way through the worktrees, nor a moved worktree's, nor one too long to tell; the agent's still");
+	// An ordinary way to the same folder, through a folder that holds the data folder: offered.
+	conversations["4"] = meta(100);
+	await both([outsideFolder, third], "the same folder by an ordinary way");
+	// That way now passes through a worktree, its end the same, within the kept answer's life and with nothing else
+	// changed: not offered, the kept answer included.
+	rmSync(join(base, "hop"));
+	symlinkSync(checkout, join(base, "hop"));
+	assert.equal(realpathSync(viaHop), outsideFolder);
+	await both([third], "a way that came to pass through a worktree, ending where it did");
+	rmSync(join(base, "hop"));
+	symlinkSync(plain, join(base, "hop"));
+	clock += OFFERED_MS;
+	await both([outsideFolder, third], "the ordinary way again");
+	// A damaged record, committed or read: no conversation lends, the agent's folder is still offered.
+	const worktreesCommit = (value: unknown) => observer!.advance({ seq: 1, changes: [{ type: "document", kind: "change", record: { kind: "pi2.worktrees" }, value }] }, {});
+	for (const damaged of [{ conversations: null }, { conversations: [] }, {}, "junk", null]) {
+		recordDoc = damaged;
+		worktreesCommit(damaged);
+		await both([third], `a damaged record, ${JSON.stringify(damaged)}, committed`);
+		observer!.advance({ seq: 1, changes: [{ type: "document", kind: "retire", record: { kind: "pi2.worktrees" } }] }, {});
+		await both([third], `a damaged record, ${JSON.stringify(damaged)}, read`);
+		recordDoc = valid;
+		worktreesCommit(valid);
+		await both([outsideFolder, third], "the record whole again");
+	}
+	step("a fork of a managed conversation, which has its folder and no record, lends none by a way through the worktrees (another name, a chain of links, a link out), nor does one into a moved worktree or one too long to tell; the same folder by an ordinary way is offered until that way passes through a worktree, kept answer included; a damaged record lets no conversation lend");
 }
 
 {
@@ -479,6 +662,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 			: definition === Agents ? { agents: {} }
 			: definition === Library ? { conversations: { ...conversations } }
 			: { cwd: id === 1 ? folder : null },
+		existingDoc: async () => undefined,
 	} as unknown as Tx;
 	// The first check passes, as it did when the folder was offered; the one in the commit is this file's own.
 	wireOfferedFolder(async (value) => value as string, NOT_OFFERED);
