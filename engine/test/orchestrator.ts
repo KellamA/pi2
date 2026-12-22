@@ -21,14 +21,14 @@ import { join } from "node:path";
 import { mock } from "node:test";
 import { BACKGROUND_CONTEXT, type Context, withCancel } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { type ConversationId, createRegistry, defineDoc, defineTask, Harness, type HarnessSettings, InboxDoc, LiveDoc, ReadAfterWrite, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { type ConversationId, createRegistry, defineDoc, defineTask, GenerationTask, Harness, type HarnessSettings, InboxDoc, LiveDoc, ReadAfterWrite, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Transaction } from "../node_modules/@earendil-works/pi-durable/dist/session/transaction.js";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
 import { claim, GONE, needs, Needs, needsIn, personOnlyStateCardsIn, type StoredNeed, withdrawNeed } from "../src/needs.ts";
 import type { CardOrigin } from "../src/needstree.ts";
-import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, projectTeamNeeds, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCardNeedEvidence, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamLiveInboxNeedsIn, type TeamNeedRow, type TeamOrdinaryNeedEvidence, teamOrdinaryNeedsIn, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
+import { CATCH_UP_ROOM, catchUp, type CountedTeamUnderRow, formatLegacyTeamNews, formatTeamHandoffs, formatTeamNeeds, formatTeamReports, formatTeamUnder, formatTeamWork, formatTeamWorking, NEWS_KEPT, packTeamCatchUp, projectTeamNeeds, type ResolvedLegacyTeamNewsId, type StateSnapshot, stateText, type TeamCardNeedEvidence, type TeamCatchUpLine, teamHandoffsIn, type TeamHandoffRow, teamLiveInboxNeedsIn, teamNeedsIn, type TeamNeedRow, type TeamOrdinaryNeedEvidence, teamOrdinaryNeedsIn, teamReportsIn, type TeamReportRow, teamUnderIn, type TeamUnderRow, teamWorkIn, teamWorkingIn, teamWorkingPlacementIdentityIn, type TeamWorkingRow, type TeamWorkSnapshot } from "../src/orchestrator.ts";
 import { type News, Projects } from "../src/projects.ts";
 import { type Report, Reports } from "../src/reports.ts";
 import { Agents, ALLOWED_BY_EVERYTHING, Inbox, type InboxItem, Library, type Meta } from "../src/state.ts";
@@ -1423,6 +1423,319 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 }
 
 {
+	const context = BACKGROUND_CONTEXT;
+	const worker = "test-run-worker", moved = "test-run-moved", removed = "test-run-removed", foreign = "p-foreign";
+	const privateText = "DO NOT SHOW: worker title, retry, checkpoint, or task kind";
+	const cid = (id: number) => id as unknown as ConversationId;
+	const input = (text: string) => ({ type: "input" as const, content: text, requestId: text });
+	const imitation = defineTask<Record<string, never>, { phase: "prepare"; attempt: number }, null>({
+		name: "test.pi.generation", version: GenerationTask.definition.version, initial: () => ({ phase: "prepare", attempt: 1 }),
+		phases: { prepare: async () => assert.fail("the impostor is never scheduled") },
+		abort: async () => assert.fail("the impostor is never aborted") });
+	const resultKind = "test.placed-worker-identity";
+	let place: HarnessSettings["placeInput"];
+	await withWakeStore(async ({ commit, preview, read, restart }) => {
+		const ids = await commit(projectIn);
+		const { root, earlier, current, other } = ids;
+		await commit(async (tx) => { await teamIn(tx, ids); await putTeam(tx, otherTeamFixture(ids)); });
+		await preview();
+		const missingChat = Number.MAX_SAFE_INTEGER - 1;
+		const missingTask = Number.MAX_SAFE_INTEGER as TaskId;
+		const fixture = await commit(async (tx) => {
+			const { projects } = await tx.doc(Projects);
+			projects[foreign] = { ...projects[projectId]!, id: foreign, conversation: null, earlier: [] };
+			const { agents } = await tx.doc(Agents);
+			for (const agent of [worker, moved, removed]) {
+				agents[agent] = { ...agents[lead]!, id: agent, name: privateText };
+				await putMember(tx, projectId, agent, agent === moved ? otherTeam : team);
+			}
+			agents[removed]!.removedAt = 2;
+			const { conversations } = await tx.doc(Library);
+			const meta: Meta = { projectId, agentId: worker, title: privateText, access: "ask", createdAt: 1, updatedAt: 99 };
+			const make = async (fields: Partial<Meta> = {}, pin: string | null = team) => {
+				const chat = (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
+				conversations[Number(chat)] = { ...meta, ...fields };
+				if (pin !== null) await pinTeamIn(tx, projectId, Number(chat), { teamId: pin });
+				return chat;
+			};
+			const create = (chat: ConversationId, owner?: TaskId) => tx.createTask(imitation, {}, {
+				ownership: owner === undefined ? { kind: "conversation" } : { kind: "task", taskId: owner }, conversationId: chat,
+			});
+			const generation = (chat: ConversationId) => tx.createTask(GenerationTask, {}, {
+				ownership: { kind: "conversation" }, conversationId: chat,
+			});
+			const point = async (chat: ConversationId, taskId: TaskId, afterRun = false) => {
+				const inputs = afterRun ? [] : [(await tx.createSubmission({ conversationId: chat, type: "input", status: "queued" })).id];
+				(await tx.doc(LiveDoc, chat)).run = { taskId, inputs, turns: 0, ...(afterRun ? { afterRun: {} } : {}) };
+			};
+			const linked = await make({ parent: earlier });
+			const exact = await generation(linked);
+			await point(linked, exact);
+			const lookalike = await make({ parent: Number(linked) });
+			const impostor = await create(lookalike);
+			await point(lookalike, impostor);
+			const wrong = await make({ parent: Number(linked) });
+			await point(wrong, exact);
+			const noRun = await make({ parent: current });
+			(await tx.doc(LiveDoc, noRun)).generation = { attempt: 2, retry: { at: 123, error: "429: " + privateText } };
+			const noDoc = await make();
+			await tx.retireDoc(LiveDoc, noDoc);
+			const unknown = await make();
+			await point(unknown, 0 as TaskId);
+			const afterRun = await make();
+			const answered = await generation(afterRun);
+			await point(afterRun, answered, true);
+			// Persist identical checkpoints and eligible statuses for both kinds without running either task.
+			const internal = tx as Tx & Pick<Transaction, "stagedTasks" | "setTask">;
+			const until = Date.now() + 86_400_000;
+			for (const task of internal.stagedTasks()) {
+				if (task.id !== exact && task.id !== impostor && task.id !== answered) continue;
+				assert.equal(task.state.status, "pending");
+				assert.deepEqual(task.state.checkpoint, GenerationTask.definition.initial({}));
+				internal.setTask({ ...task, state: { ...task.state, status: "sleeping", until } });
+			}
+			const stale = await make();
+			await point(stale, missingTask);
+			const ended = await make(), finishing = await make(), aborting = await make();
+			const terminal = await create(ended), completing = await create(finishing), aborted = await create(aborting);
+			await create(finishing, completing); // Ordinary owned work holds the completing receipt.
+			await point(ended, terminal);
+			await point(finishing, completing);
+			await point(aborting, aborted);
+
+			const conflicting = await make(), retained = await make(), outside = await make(), claimed = await make();
+			const { projects: trees } = await tx.doc(Teams);
+			trees[foreign] = { teams: {}, members: {}, news: {}, conversationTeams: { [Number(conflicting)]: team } };
+			Object.assign(trees[projectId]!, { frozenConversations: { [Number(retained)]: true } });
+			const sibling = trees[projectId]!.teams[otherTeam]!;
+			sibling.earlier.push(Number(claimed));
+			sibling.outsideTextIn = [Number(outside)];
+			await make({ parent: other });
+			await make({ parent: Number(retained) });
+			await make({ projectId: foreign });
+			await make({ projectAgentId: "unresolved-copy" });
+			await make({ agentId: moved });
+			await make({ agentId: removed });
+			await make({ agentId: "missing-worker" });
+			await make({ agentId: lead });
+			await make({}, null);
+			await make({}, otherTeam);
+			conversations[missingChat] = meta;
+			await pinTeamIn(tx, projectId, missingChat, { teamId: team });
+			return { linked, exact, lookalike, impostor, wrong, noRun, noDoc, unknown, afterRun, stale, ended, finishing, aborting, terminal, completing, aborted };
+		});
+		const { linked, exact, lookalike, impostor, wrong, noRun, noDoc, unknown, afterRun, stale, ended, finishing, aborting, terminal, completing, aborted } = fixture;
+		const replace = (tx: Tx, record: Parameters<Transaction["setTask"]>[0]) => (tx as Tx & Pick<Transaction, "setTask">).setTask(record);
+		const [end, finish, abort] = await Promise.all([terminal, completing, aborted].map((id) => read().getTask(id, context)));
+		const task = await read().getTask(exact, context), fake = await read().getTask(impostor, context);
+		assert.equal(task?.kind, GenerationTask.definition.name);
+		assert.equal(fake?.kind, imitation.definition.name);
+		assert.deepEqual(fake?.state, task?.state, "a matching checkpoint and status cannot prove the registered kind");
+		await commit((tx) => {
+			replace(tx, { ...end!, state: { status: "terminal", outcome: { status: "completed", result: null } }, memos: undefined });
+			replace(tx, { ...finish!, state: { status: "completing", outcome: { status: "completed", result: null } }, memos: undefined });
+			replace(tx, { ...abort!, abortRequested: true });
+		});
+		assert.equal((await read().getTask(completing, context))?.state.status, "completing");
+		assert.equal((await read().getTask(aborted, context))?.state.status, "pending");
+		const accepted = [linked, lookalike, wrong, noRun, noDoc, unknown, afterRun, stale, ended, finishing, aborting];
+		const labels = ["generation-match", "not-generation", "task-mismatch", "no-run", "no-live-doc", "unknown", "no-active-input",
+			"task-mismatch", "task-mismatch", "task-mismatch", "task-mismatch"];
+		const expected = { kind: "lead", workers: accepted.map((conversation, i) => ({ conversation: Number(conversation), agent: worker, evidence: labels[i] })) };
+		const links = [exact, impostor, exact, missingTask, terminal, completing, aborted];
+		const conv = () => read().conversation(cid(current), context).then((chat) => chat!);
+		const entries = async () => (await (await conv()).entries({ order: "ascending" }, 50, undefined, context)).items;
+		const inbox = () => read().snapshot(InboxDoc, cid(current), context);
+		const save = () => Promise.all(accepted.map((chat) => read().snapshot(LiveDoc, chat, context)));
+		const saved = await save();
+		const receiving = await conv();
+		const queued = await commit(async (tx) => {
+			const live = await tx.doc(LiveDoc, receiving.id);
+			live.compactions = [{ taskId: "test-identity-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
+			const id = await receiving.submit(tx, { ...input("queued identity"), whenBusy: "steer" });
+			delete live.compactions;
+			return id;
+		});
+		const before = await entries(), pending = await inbox();
+		assert.deepEqual(pending?.items.map(({ id }) => id), [queued]);
+		const rollback = new Error("discard queued identity placement");
+		let placements = 0, discard = true, reopened = false;
+		place = async (tx, id, _now, placement) => {
+			assert.equal(id, current);
+			if (!reopened && ++placements !== 2) return; // The first queued input writes an entry before the second hook.
+			if (!reopened) {
+				await assert.rejects(tx.conversation(id), ReadAfterWrite);
+				await assert.rejects(tx.task(exact), ReadAfterWrite);
+			}
+			const exists: ConversationId[] = [], runs: ConversationId[] = [], tasks: TaskId[] = [];
+			const proof = {
+				conversationExists: (chat: ConversationId) => { exists.push(chat); return placement.conversationExists(chat); },
+				liveRunFacts: (chat: ConversationId) => { runs.push(chat); return placement.liveRunFacts(chat); },
+				taskFacts: (taskId: TaskId) => { tasks.push(taskId); return placement.taskFacts(taskId); },
+			};
+			const identity = (receiver = Number(id)) => teamWorkingPlacementIdentityIn(tx, receiver, proof, teamWatcherProofIn);
+			assert.equal(await identity(earlier), undefined, "not the new destination of an earlier lead");
+			assert.equal(await identity(root), undefined, "top keeps its old state path");
+			assert.equal(await identity(Number(linked)), undefined, "a worker cannot read lead state");
+			assert.deepEqual(exists, []);
+			const { agents } = await tx.doc(Agents);
+			agents[lead]!.mcpServers = ["test-outside-source"];
+			assert.deepEqual(await identity(), { kind: "watcher" }, "real watcher proof, not a wired boolean stub");
+			assert.deepEqual(exists.splice(0), [id], "a watcher proves only its own existence");
+			assert.deepEqual([runs, tasks], [[], []]);
+			delete agents[lead]!.mcpServers;
+			const observed = await identity();
+			assert.deepEqual(observed, expected);
+			assert.deepEqual(exists.splice(0), [id, ...accepted, cid(missingChat)], "reject conflicting placement before probing a worker");
+			assert.deepEqual(runs.splice(0), accepted, "never inspect the receiver or a worker without a conversation row");
+			assert.deepEqual(tasks.splice(0), links, "look up only the exact run's task, not any task of the worker");
+			await tx.appendEntry(id, { kind: resultKind, data: observed! });
+			if (!discard) return;
+
+			// An injected classifier answers only watcher or not. It never decides that a chat, a version or a side chat is
+			// a lead's conversation: the placement receiver refuses those before any classifier or existence probe.
+			let classified = 0;
+			const injected = async () => { classified++; return "non-watcher" as const; };
+			const evidence = { conversationExists: proof.conversationExists, watcherProofIn: injected };
+			const readers = {
+				identity: () => teamWorkingPlacementIdentityIn(tx, Number(id), proof, injected),
+				reports: () => teamReportsIn(tx, Number(id), evidence),
+				work: () => teamWorkIn(tx, Number(id), evidence),
+				handoffs: () => teamHandoffsIn(tx, Number(id), undefined, evidence),
+				under: () => teamUnderIn(tx, Number(id), { watcherProofIn: injected }, { conversationExists: proof.conversationExists }),
+			};
+			for (const [name, reader] of Object.entries(readers)) {
+				const before = classified;
+				await reader();
+				assert.ok(classified > before, `${name}: the injected non-watcher reaches the ordinary lead`);
+			}
+			assert.deepEqual(await readers.identity(), expected, "the injected non-watcher is otherwise taken as the live lead");
+			const forget = () => { exists.splice(0); runs.splice(0); tasks.splice(0); };
+			forget();
+			classified = 0;
+			const receiverMeta: Partial<Meta> = (await tx.doc(Library)).conversations[Number(id)]!;
+			const kinds: Partial<Meta>[] = [{ chat: true }, { version: true }, { sideChat: { projectId } },
+				{ chat: false as never }, { version: null as never }, { sideChat: null as never }];
+			for (const kind of kinds) {
+				Object.assign(receiverMeta, kind);
+				for (const [name, reader] of Object.entries(readers)) {
+					assert.equal(await reader(), undefined, `${name}: ${JSON.stringify(kind)} is never a live lead`);
+				}
+				for (const key of Object.keys(kind) as (keyof Meta)[]) delete receiverMeta[key];
+			}
+			assert.deepEqual([classified, exists, runs, tasks], [0, [], [], []], "refused before any classifier or existence probe");
+			assert.deepEqual(await readers.identity(), expected, "the restored lead reads as before");
+			forget();
+
+			// The same receiver against the real classifier alone, no injected answer anywhere. A frozen, pinned or marked
+			// receiver, in its own project or another, and a chat, version or side chat marker, damaged too, are refused by
+			// every placed reader and by the classifier itself. Controls beside each prove the change, not the fixture, refuses.
+			const receiver = Number(id);
+			const site = { projectId, teamId: team, lead, conversationId: receiver };
+			const realEvidence = { conversationExists: proof.conversationExists, watcherProofIn: teamWatcherProofIn };
+			const real = {
+				identity: () => teamWorkingPlacementIdentityIn(tx, receiver, proof, teamWatcherProofIn),
+				reports: () => teamReportsIn(tx, receiver, realEvidence),
+				work: () => teamWorkIn(tx, receiver, realEvidence),
+				handoffs: () => teamHandoffsIn(tx, receiver, undefined, realEvidence),
+				under: () => teamUnderIn(tx, receiver, { watcherProofIn: teamWatcherProofIn }, { conversationExists: proof.conversationExists }),
+			};
+			const proved = async (label: string) => {
+				assert.equal(await teamWatcherProofIn(tx, site), "non-watcher", `${label}: the real classifier proves the lead`);
+				for (const [name, reader] of Object.entries(real)) assert.notEqual(await reader(), undefined, `${name}: ${label} reads the lead`);
+				assert.deepEqual(await real.identity(), expected, `${label}: the exact worker evidence`);
+				forget();
+			};
+			await proved("positive control");
+			const set = (target: object, key: string, value: unknown) => {
+				const row = target as Record<string, unknown>;
+				const had = Object.hasOwn(row, key), was = row[key];
+				row[key] = value;
+				return () => { if (had) row[key] = was; else delete row[key]; };
+			};
+			type Tree = { teams: Record<string, unknown>; conversationTeams?: Record<string, string>; frozenConversations?: Record<string, true> };
+			const trees = (await tx.doc(Teams)).projects as unknown as Record<string, Tree>;
+			const ownTree = trees[projectId]!, foreignTree = trees[foreign]!;
+			const ownSibling = ownTree.teams[otherTeam] as { outsideTextIn?: number[] };
+			const foreignTeam = "t-00000000-0000-0000-0000-0000000000f1";
+			const foreignRow = teamFixture(ids, { id: foreignTeam, projectId: foreign, above: foreign, lead: otherLead, conversation: null, earlier: [] });
+			const controls: [string, () => () => void][] = [
+				["another project's live team, marking nothing here", () => set(foreignTree.teams, foreignTeam, foreignRow)],
+				["another project's empty freeze map", () => set(foreignTree, "frozenConversations", {})],
+				["its own team's pin restated", () => set(ownTree.conversationTeams!, String(receiver), team)],
+			];
+			const refusals: [string, () => () => void][] = [
+				["frozen in its own project", () => set(ownTree, "frozenConversations", { ...ownTree.frozenConversations, [receiver]: true })],
+				["frozen in another project", () => set(foreignTree, "frozenConversations", { [receiver]: true })],
+				["pinned to another team of its project", () => set(ownTree.conversationTeams!, String(receiver), otherTeam)],
+				["pinned in another project", () => set(foreignTree.conversationTeams!, String(receiver), team)],
+				["marked by another team of its project", () => set(ownSibling, "outsideTextIn", [...ownSibling.outsideTextIn ?? [], receiver])],
+				["marked by another project's team", () => set(foreignTree.teams, foreignTeam, { ...foreignRow, outsideTextIn: [receiver] })],
+			];
+			for (const [label, change] of controls) {
+				const undo = change();
+				await proved(label);
+				undo();
+			}
+			for (const [label, change] of refusals) {
+				const undo = change();
+				assert.equal(await teamWatcherProofIn(tx, site), undefined, `the real classifier refuses a receiver ${label}`);
+				for (const [name, reader] of Object.entries(real)) assert.equal(await reader(), undefined, `${name}: a receiver ${label}`);
+				assert.deepEqual([runs, tasks], [[], []], `${label}: no worker probed`);
+				forget();
+				undo();
+				await proved(`after ${label}`);
+			}
+			for (const kind of kinds) {
+				Object.assign(receiverMeta, kind);
+				const label = JSON.stringify(kind);
+				assert.equal(await teamWatcherProofIn(tx, site), undefined, `the real classifier refuses a receiver ${label}`);
+				for (const [name, reader] of Object.entries(real)) assert.equal(await reader(), undefined, `${name}: a receiver ${label}`);
+				assert.deepEqual([exists, runs, tasks], [[], [], []], `${label}: refused before any existence probe`);
+				for (const key of Object.keys(kind) as (keyof Meta)[]) delete receiverMeta[key];
+				await proved(`after ${label}`);
+			}
+
+			replace(tx, { ...task!, abortRequested: true });
+			const overlap = expected.workers.map((row) => row.conversation === Number(linked) || row.conversation === Number(wrong)
+				? { ...row, evidence: "unknown" } : row);
+			assert.deepEqual(await identity(), { kind: "lead", workers: overlap }, "a staged task write is unknown, not a published mismatch");
+			const staged = (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
+			const { conversations } = await tx.doc(Library);
+			conversations[Number(staged)] = { ...conversations[Number(linked)]! };
+			await pinTeamIn(tx, projectId, Number(staged), { teamId: team });
+			assert.equal(await identity(), undefined, "a staged eligible worker does not prove a conversation or an empty list");
+			assert.ok(!runs.includes(staged));
+			throw rollback;
+		};
+		const drain = async () => (await conv()).submit(input("drain identity"), context);
+		await assert.rejects(drain(), rollback);
+		assert.equal(placements, 2);
+		assert.deepEqual(await entries(), before);
+		assert.deepEqual(await inbox(), pending);
+		assert.deepEqual(await save(), saved);
+		assert.deepEqual(await read().getTask(exact, context), task);
+		discard = false;
+		placements = 0;
+		await drain();
+		await (await conv()).waitForIdle(context);
+		assert.equal(placements, 2);
+		const markers = async () => (await entries()).filter(({ kind }) => kind === resultKind).map(({ data }) => data);
+		assert.deepEqual(await markers(), [expected]);
+		assert.deepEqual((await inbox())?.items, []);
+		assert.equal(await read().snapshot(LiveDoc, noDoc, context), undefined, "the missing LiveDoc was not created");
+		await restart();
+		reopened = true;
+		assert.deepEqual(await markers(), [expected]);
+		await (await conv()).submit(input("identity after reopen"), context);
+		await (await conv()).waitForIdle(context);
+		assert.deepEqual(await markers(), [expected, expected]);
+		assert.deepEqual(await save(), saved, "identity observation never changes worker live documents");
+	}, { placeInput: async (...args) => place?.(...args) });
+	step("placed worker evidence proves the registered generation, not an impostor, execution or idle");
+}
+
+{
 	const privateText = "DO NOT SHOW: hand-off title, message, or other private words";
 	const own = `pi2:${team}`, childList = `pi2:${otherTeam}`, topList = `pi2:${projectId}`;
 	const extraTeam = (n: number) => `t-00000000-0000-0000-0000-00000000000${n}`;
@@ -2229,6 +2542,181 @@ step("SQLite card evidence joins ordinary Needs you before one cap, hiding priva
 	step("the dormant under read shows only proved direct lead states without words, writes, counts or watcher reads");
 }
 
+{
+	const context = BACKGROUND_CONTEXT;
+	const cid = (id: number) => id as unknown as ConversationId;
+	const idFor = (n: number) => `t-00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+	const waiting = idFor(3), retired = idFor(4);
+	const pause = { by: "person", at: 10 } as const;
+	const input = (text: string) => ({ type: "input" as const, content: text, requestId: text });
+	const statusKind = "test.under-status";
+	let place: HarnessSettings["placeInput"];
+	await withWakeStore(async ({ commit, preview, read, restart }) => {
+		const leads = await commit(projectIn);
+		const { current, root, earlier, other } = leads;
+		const addChild = async (tx: Tx, id: string, createdAt: number, above = team) => {
+			const agent = `lead-${id}`;
+			const { agents } = await tx.doc(Agents);
+			const { conversations } = await tx.doc(Library);
+			const chat = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			agents[agent] = { ...agents[lead]!, id: agent };
+			conversations[chat] = { ...conversations[current]!, agentId: agent };
+			await putTeam(tx, teamFixture(leads, { id, above, lead: agent, conversation: chat, earlier: [], createdAt }));
+			return chat;
+		};
+		const waitingChat = await commit(async (tx) => {
+			await teamIn(tx, leads);
+			const chat = await addChild(tx, waiting, 20);
+			await putTeam(tx, { ...otherTeamFixture(leads), above: team, createdAt: 20, paused: pause });
+			await addChild(tx, idFor(5), 1, otherTeam);
+			await addChild(tx, idFor(6), 1, projectId);
+			return chat;
+		});
+		await preview();
+		const row = (teamId: string, state: TeamUnderRow["state"]): TeamUnderRow => ({ teamId, state });
+		const expected = [row(otherTeam, "paused"), row(waiting, "waiting")];
+		const conv = (await read().conversation(cid(current), context))!;
+		const entries = () => conv.entries({ order: "ascending" }, 20, undefined, context).then(({ items }) => items);
+		const inbox = () => read().snapshot(InboxDoc, conv.id, context);
+		const saved = () => Promise.all([read().snapshot(Library, context), read().snapshot(Projects, context),
+			read().snapshot(Agents, context), read().snapshot(Teams, context), read().snapshot(Wakeups, context)]);
+		const beforeStores = await saved();
+		const queued = await commit(async (tx) => {
+			const live = await tx.doc(LiveDoc, conv.id);
+			live.compactions = [{ taskId: "test-under-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
+			const id = await conv.submit(tx, { ...input("queued under status"), whenBusy: "steer" });
+			delete live.compactions;
+			return id;
+		});
+		const before = await entries(), pending = await inbox();
+		assert.deepEqual(pending?.items.map(({ id }) => id), [queued]);
+		const rollback = new Error("discard the queued under status placement");
+		let placements = 0, discard = true;
+		place = async (tx, id, _now, placement) => {
+			assert.equal(id, conv.id);
+			if (++placements === 1) return; // Dequeuing the prior input stages table writes before the next placement.
+			assert.equal(placements, 2);
+			await assert.rejects(tx.conversation(id), ReadAfterWrite);
+			await assert.rejects(tx.conversation(cid(other)), ReadAfterWrite);
+			const proved: number[] = [], probed: number[] = [], consulted: number[] = [];
+			const readers: NonNullable<Parameters<typeof teamUnderIn>[2]> = {
+				watcherProofIn: (from, site) => {
+					assert.equal(from, tx);
+					assert.deepEqual(site, { projectId, teamId: team, lead, conversationId: current });
+					proved.push(site.conversationId);
+					return teamWatcherProofIn(from, site);
+				},
+				stateIn: async (from, site) => {
+					assert.equal(from, tx);
+					consulted.push(site.conversationId);
+					assert.deepEqual(site, { projectId, teamId: waiting, lead: `lead-${waiting}`, conversationId: waitingChat });
+					return "waiting";
+				},
+			};
+			const evidence = { conversationExists: (chat: ConversationId) => {
+				probed.push(Number(chat));
+				return placement.conversationExists(chat);
+			} };
+			const status = (receiver = current) => teamUnderIn(tx, receiver, readers, evidence);
+			const rows = await status();
+			assert.deepEqual(rows, expected, "same-time children sort by team id, not fixture insertion order");
+			assert.deepEqual(proved, [current], "only the receiver needs watcher classification");
+			assert.deepEqual(probed.sort((a, b) => a - b), [current, other, waitingChat]);
+			assert.deepEqual(consulted, [waitingChat], "no state probe for a paused child, sibling or grandchild");
+			await tx.appendEntry(id, { kind: statusKind, data: rows });
+			if (!discard) return;
+
+			assert.deepEqual(await teamUnderIn(tx, current, readers), expected, "ordinary callers still have their document-scoped path");
+			assert.equal(await teamUnderIn(tx, current, {}, placement), undefined, "existence alone does not classify the receiver");
+			assert.equal(await status(root), undefined);
+			assert.equal(await status(earlier), undefined);
+			const { agents } = await tx.doc(Agents);
+			agents[otherLead]!.mcpServers = ["outside-child"];
+			assert.deepEqual(await status(), expected, "a child's watcher standing does not prevent wordless status");
+			agents[lead]!.mcpServers = ["outside-receiver"];
+			probed.length = consulted.length = 0;
+			assert.deepEqual(await status(), [], "a proved watcher sees no children");
+			assert.deepEqual(probed, [current]);
+			assert.equal(consulted.length, 0);
+			agents[lead]!.mcpServers = "damaged" as never;
+			assert.equal(await status(), undefined, "unknown watcher classification is not a proved empty part");
+			delete agents[lead]!.mcpServers;
+			const { projects } = await tx.doc(Teams);
+			const tree = projects[projectId]!;
+			const child = tree.teams[otherTeam]!, receiver = tree.teams[team]!;
+			receiver.paused = pause;
+			assert.equal(await status(), undefined, "placement cannot show anything to a paused receiver");
+			delete receiver.paused;
+			assert.deepEqual(await teamUnderIn(tx, current, { watcherProofIn: teamWatcherProofIn }, placement), expected.slice(0, 1));
+			assert.deepEqual(await teamUnderIn(tx, current, { watcherProofIn: teamWatcherProofIn, stateIn: async () => "paused" as never }, placement),
+				expected.slice(0, 1), "only the proved stored pause gives paused");
+
+			const remaining = expected.slice(1);
+			const { conversations } = await tx.doc(Library);
+			const meta = conversations[other]!;
+			meta.archivedAt = 3;
+			assert.deepEqual(await status(), remaining, "archived identity cannot contribute even a stored pause");
+			delete meta.archivedAt;
+			child.above = projectId;
+			assert.deepEqual(await status(), remaining, "staged move takes the child out of scope");
+			child.above = team;
+			tree.teams[retired] = teamFixture(leads, { id: retired, lead: "retired-lead", conversation: null, earlier: [other], removedAt: 2 });
+			assert.deepEqual(await status(), remaining, "retained earlier lineage contradicts a current claim");
+			delete tree.teams[retired];
+			tree.conversationTeams = { [other]: waiting };
+			assert.deepEqual(await status(), remaining, "a conflicting local pin hides the child");
+			tree.conversationTeams[other] = otherTeam;
+			projects["p-retained"] = { teams: {}, members: {}, news: {}, conversationTeams: { [other]: otherTeam } };
+			assert.deepEqual(await status(), remaining, "a matching pin cannot conceal a conflicting foreign claim");
+			delete projects["p-retained"];
+			Object.assign(tree, { frozenConversations: { [other]: true } });
+			assert.deepEqual(await status(), remaining, "a frozen child is hidden even with a valid pin");
+			Object.assign(tree, { frozenConversations: {} });
+
+			const missing = 9_999_999;
+			conversations[missing] = { ...meta };
+			child.conversation = missing;
+			assert.equal(await placement.conversationExists(cid(missing)), false);
+			assert.deepEqual(await status(), remaining, "a proved table miss is not unknown");
+			const staged = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			conversations[staged] = { ...meta };
+			child.conversation = staged;
+			assert.equal(await placement.conversationExists(cid(staged)), undefined);
+			assert.equal(await status(), undefined, "an overlapping creation makes the otherwise eligible paused row unknown");
+			delete child.paused;
+			consulted.length = 0;
+			assert.equal(await status(), undefined, "an overlapping child without a pause is also unknown");
+			assert.ok(!consulted.includes(staged), "injected state cannot stand in for existence proof");
+			child.paused = pause;
+			tree.conversationTeams[staged] = waiting;
+			probed.length = 0;
+			assert.deepEqual(await status(), remaining, "filter a known hidden child before asking for table evidence");
+			assert.ok(!probed.includes(staged));
+			child.removedAt = 3;
+			delete tree.conversationTeams[staged];
+			tree.teams[waiting]!.removedAt = 3;
+			assert.deepEqual(await status(), [], "with only ineligible children, the part is proved empty");
+			throw rollback;
+		};
+		const retry = () => conv.submit(input("drain under status"), context);
+		await assert.rejects(retry(), rollback);
+		assert.equal(placements, 2);
+		assert.deepEqual(await entries(), before);
+		assert.deepEqual(await inbox(), pending, "the earlier input can be dequeued again");
+		assert.deepEqual(await saved(), beforeStores);
+		discard = false;
+		placements = 0;
+		await retry();
+		await conv.waitForIdle(context);
+		assert.equal(placements, 2);
+		assert.deepEqual((await entries()).filter(({ kind }) => kind === statusKind).map(({ data }) => data), [expected]);
+		assert.deepEqual((await inbox())?.items, []);
+		await restart();
+		assert.deepEqual(await saved(), beforeStores, "no stored evidence changes or new policy documents after retry and reopen");
+	}, { placeInput: async (...args) => place?.(...args) });
+	step("the dormant under read proves exact direct children after queued SQLite writes, with rollback and retry");
+}
+
 // ---- Live Inbox evidence, apart from placement and the durable store
 
 const defer = <T>() => {
@@ -2476,27 +2964,27 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 			registry: createRegistry(), models: createModels(), settings: { placeInput: async (...args) => place?.(...args) },
 		}, context);
 		const commit = <T>(fn: (tx: Tx) => Promise<T>) => h.commit(fn, context);
+		const workerAgent = "test-inbox-placement-worker";
 		const { current, other, earlier, root, worker } = await commit(async (tx) => {
 			const ids = await projectIn(tx);
 			(await tx.doc(Teams)).preview = { on: true, at: 0 };
 			await teamIn(tx, ids);
 			await putTeam(tx, { ...otherTeamFixture(ids), above: team });
-			const agent = "test-inbox-placement-worker";
 			const { agents } = await tx.doc(Agents), { conversations } = await tx.doc(Library);
-			agents[agent] = { ...agents[lead]!, id: agent };
-			await putMember(tx, projectId, agent, team);
+			agents[workerAgent] = { ...agents[lead]!, id: workerAgent };
+			await putMember(tx, projectId, workerAgent, team);
 			const worker = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
-			conversations[worker] = { ...conversations[ids.current]!, agentId: agent, parent: ids.current };
+			conversations[worker] = { ...conversations[ids.current]!, agentId: workerAgent, parent: ids.current };
 			await pinTeamIn(tx, projectId, worker, { teamId: team });
 			return { ...ids, worker };
 		});
-		const [own, member, child, wrong, aborted, terminal, waitingToRun, unasked] = await commit(async (tx) => [
+		const [own, member, child, wrong, aborted, terminal, waitingToRun, unasked, hidden] = await commit(async (tx) => [
 			await task(tx, current), await task(tx, worker), await task(tx, other), await task(tx, root),
-			await task(tx, worker), await task(tx, worker), await task(tx, worker), await task(tx, worker),
+			await task(tx, worker), await task(tx, worker), await task(tx, worker), await task(tx, worker), await task(tx, root),
 		] as const);
 		// Publish fixture task records independently of the real Inbox. Even a running task need not be asking.
 		await commit(async (tx) => {
-			const records = await Promise.all([own, member, child, wrong, aborted, terminal, unasked].map(async (id) => (await tx.task(id))!));
+			const records = await Promise.all([own, member, child, wrong, aborted, terminal, unasked, hidden].map(async (id) => (await tx.task(id))!));
 			for (const record of records) {
 				if (record.id === terminal) replaceTask(tx, { ...record, memos: undefined, state: { status: "terminal", outcome: { status: "completed", result: null } } });
 				else replaceTask(tx, { ...record, state: { status: "running", checkpoint: { phase: "held" } },
@@ -2513,19 +3001,21 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 		const missing = Number.MAX_SAFE_INTEGER as TaskId;
 		// Each is in scope; none is corroborated: another conversation's task, an abort, an end, a task not yet running, none.
 		for (const id of [wrong, aborted, terminal, waitingToRun, missing]) ask(item(id, worker));
-		const expected = [
-			{ id: String(child), conversation: other, kind: "decision", createdAt: 1 },
-			{ id: old.id, conversation: worker, kind: "approval", createdAt: 2 },
-			{ id: String(own), conversation: current, kind: "question", createdAt: 3 },
-		];
+		// Out of every receiver's scope below, though its task is published and running.
+		ask(item(hidden, root));
+		const childLive = { id: String(child), conversation: other, kind: "decision" } as const;
+		const memberLive = { id: old.id, conversation: worker, kind: "approval" } as const;
+		const ownLive = { id: String(own), conversation: current, kind: "question" } as const;
+		const expected = [{ ...childLive, createdAt: 1 }, { ...memberLive, createdAt: 2 }, { ...ownLive, createdAt: 3 }];
 		const conv = (await h.conversation(cid(current), context))!;
-		const queued = await commit(async (tx) => {
+		const enqueue = (text: string) => commit(async (tx) => {
 			const live = await tx.doc(LiveDoc, conv.id);
 			live.compactions = [{ taskId: "test-inbox-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
-			const id = await conv.submit(tx, { ...input("queued live needs"), whenBusy: "steer" });
+			const id = await conv.submit(tx, { ...input(text), whenBusy: "steer" });
 			delete live.compactions;
 			return id;
 		});
+		const queued = await enqueue("queued live needs");
 		const queue = async () => (await h.snapshot(InboxDoc, conv.id, context))?.items.map(({ id }) => id);
 		const entries = async () => (await conv.entries({ order: "ascending" }, 20, undefined, context)).items;
 		assert.deepEqual(await queue(), [queued]);
@@ -2539,6 +3029,8 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 			await assert.rejects(tx.conversation(id), ReadAfterWrite);
 			await assert.rejects(tx.task(member), ReadAfterWrite);
 			assert.equal(await teamLiveInboxNeedsIn(tx, current, inbox, teamWatcherProofIn), undefined, "no table fallback");
+			assert.deepEqual(await teamNeedsIn(tx, current, new Inbox(), teamWatcherProofIn, placement), { rows: [], text: "Under Needs you: none." },
+				"proved empty for an ordinary lead with no stored Needs, no cards and no live waits");
 			const status = (receiver = current) => teamLiveInboxNeedsIn(tx, receiver, inbox, async (original, site) => {
 				assert.equal(original, tx, "watcher proof uses the original placement transaction");
 				return teamWatcherProofIn(original, site);
@@ -2590,6 +3082,155 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 		assert.ok(waits.every((wait) => inbox.stillWaiting(wait)), "the reads neither answer nor replace any wait");
 		assert.equal(await h.snapshot(Needs, context), undefined);
 		assert.equal(await h.snapshot(Wakeups, context), undefined);
+		step("queued SQLite placement corroborates real Inbox attempts with published task facts and rechecks them before rollback and retry");
+
+		// Put the durable needs in after enqueue, so the combined part must read them at the actual placement.
+		const queuedCombined = await enqueue("queued combined needs");
+		const { ownStored, childStored, late, first, rest } = await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			const stored = (conversationId: number, createdAt: number): TeamNeedRow => {
+				const id = `n${doc.next++}`;
+				doc.items[id] = { id, kind: "question", projectId, conversationId, createdAt, callId: null, question: secret };
+				return { id, kind: "question", conversation: conversationId };
+			};
+			// Retained cards with private origins, neither registered nor activated; the frame names the wrong scope.
+			const card = (kind: string, createdAt: number, origin?: CardOrigin): TeamNeedRow => {
+				const id = `n${doc.next++}`;
+				doc.registeredItems ??= {};
+				doc.registeredItems[id] = { id, kind, projectId, conversationId: root, callId: null, createdAt, revision: 1,
+					data: { team, text: secret } } as never;
+				if (origin !== undefined) {
+					doc.origins ??= {};
+					doc.origins[id] = { card: origin };
+				}
+				return { id, kind };
+			};
+			const ownStored = stored(current, 2), childStored = stored(other, 45), late = stored(worker, 90);
+			stored(root, 0);
+			const origin: CardOrigin = { projectId, team: otherTeam, by: { person: true } };
+			const first = card("teamSettings", 1, origin);
+			const rest = Array.from({ length: 27 }, (_, i) => card("teamRule", 4 + i, origin));
+			card("teamSettings", 0, { ...origin, team });
+			card("teamSettings", 0, { ...origin, by: { agentId: lead, conversationId: earlier } });
+			card("teamSettings", 0); // A card with a plausible display frame but no origin proves nothing.
+			return { ownStored, childStored, late, first, rest };
+		});
+		const want = [childLive, first, memberLive, ownStored, ownLive, ...rest, childStored, late];
+		const part = (rows: readonly TeamNeedRow[]) => {
+			const shown = rows.slice(0, 30).map(({ id, kind, conversation }) =>
+				conversation === undefined ? `${id} (${kind})` : `${id} (${kind}), conversation ${conversation}`);
+			return { rows, text: `Under Needs you: ${shown.join("; ") || "none"}${rows.length > 30 ? `; and ${rows.length - 30} more` : ""}.` };
+		};
+		const savedNeeds = await h.snapshot(Needs, context);
+		const combinedKind = "test.combined-needs-status";
+		const beforeCombined = await entries();
+		const discardCombined = new Error("discard combined Needs you placement");
+		assert.deepEqual(await queue(), [queuedCombined]);
+		discard = true;
+		calls = 0;
+		place = async (tx, id, _now, placement) => {
+			assert.equal(id, current);
+			if (++calls !== 2) return;
+			await assert.rejects(tx.conversation(id), ReadAfterWrite);
+			await assert.rejects(tx.task(member), ReadAfterWrite);
+			const status = (receiver = current, evidence = placement, waits = inbox) => teamNeedsIn(tx, receiver, waits, async (original, site) => {
+				assert.equal(original, tx, "watcher proof uses the original placement transaction");
+				return teamWatcherProofIn(original, site);
+			}, evidence);
+			let readCards = false, sampledAfterCards = false, samples = 0, replaced = false;
+			const sample = inbox.waitingMetadata.bind(inbox);
+			const sampling = mock.method(inbox, "waitingMetadata", () => {
+				samples++;
+				sampledAfterCards = readCards;
+				return sample();
+			});
+			workPolicyWatcher = async (teamId, original) => {
+				assert.equal(original, tx, "the private-card reader uses the original placement transaction");
+				assert.equal(teamId, team);
+				readCards = true;
+				return false;
+			};
+			let result;
+			try {
+				result = await status(current, { ...placement, taskFacts: async (taskId) => {
+					assert.notEqual(taskId, hidden, "an out-of-scope wait's task is never looked up");
+					const facts = await placement.taskFacts(taskId);
+					if (discard && taskId === missing) {
+						replaced = inbox.answer(old.id, "done");
+						ask(old); // The published task still matches, but this is not the sampled attempt.
+					}
+					return facts;
+				} });
+			} finally {
+				sampling.mock.restore();
+				workPolicyWatcher = undefined;
+			}
+			assert.equal(samples, 1, "one Inbox sample");
+			assert.ok(sampledAfterCards, "the live sample follows the durable reads");
+			assert.equal(replaced, discard);
+			assert.deepEqual(result, part(discard ? want.filter(({ id }) => id !== old.id) : want),
+				"one ordered list and one cap, out-of-scope cards and waits left out, the exact live attempts rechecked");
+			assert.ok(!JSON.stringify(result).includes(secret), "no words of a need, card or wait");
+			await tx.appendEntry(id, { kind: combinedKind, data: JSON.parse(JSON.stringify(result)) });
+			if (!discard) return;
+
+			assert.equal(await status(root), undefined, "the top has its own reader");
+			assert.equal(await status(earlier), undefined, "an earlier lead is not a receiver");
+			const tree = (await tx.doc(Teams)).projects[projectId]!;
+			const ancestor = tree.teams[team]!, childTeam = tree.teams[otherTeam]!;
+			assert.deepEqual(await status(other), part([childLive, childStored]), "the child has standing before the ancestor pauses");
+			ancestor.paused = { at: 3, by: "person" };
+			assert.equal(await status(other), undefined, "a paused ancestor omits the child's whole part");
+			delete ancestor.paused;
+
+			tree.members[workerAgent] = otherTeam;
+			assert.deepEqual(await status(), part(want.filter(({ conversation }) => conversation !== worker)),
+				"the old pin cannot keep a moved worker's stored or live needs in scope");
+			tree.members[workerAgent] = team;
+
+			childTeam.removedAt = 3;
+			assert.deepEqual(await status(), part([memberLive, ownStored, ownLive, late]),
+				"the removed child contributes no stored needs, live waits, private cards or remainder");
+			delete childTeam.removedAt;
+
+			const stagedWait = await task(tx, worker);
+			ask(item(stagedWait, worker));
+			try { assert.equal(await status(), undefined, "a staged task is unknown, so the whole part is"); }
+			finally { inbox.answer(String(stagedWait), "done"); }
+			const doc = await needsIn(tx);
+			delete doc.origins![first.id];
+			assert.deepEqual(await status(), part(want.filter(({ id }) => id !== first.id)), "an unproved card is out before counting");
+			doc.registeredItems = "damaged" as never;
+			assert.equal(await status(), undefined, "unknown card evidence omits the ordinary lead's whole part");
+			const agent = (await tx.doc(Agents)).agents[lead]!;
+			agent.mcpServers = ["test-outside-source"];
+			workPolicyWatcher = async () => assert.fail("a proved watcher must not call the private-card reader");
+			try {
+				assert.deepEqual(await status(), part([ownStored, ownLive]), "a watcher gets only its own stored and live rows, even with unreadable cards");
+				delete doc.items[ownStored.id];
+				assert.deepEqual(await status(current, placement, new Inbox()), part([]), "no own needs and no own waits is proved empty");
+				agent.mcpServers = "damaged" as never;
+				assert.equal(await status(), undefined, "unknown watcher standing is not proved empty");
+			} finally { workPolicyWatcher = undefined; }
+			throw discardCombined;
+		};
+		const drainCombined = () => conv.submit(input("drain queued combined needs"), context);
+		await assert.rejects(drainCombined(), discardCombined);
+		assert.equal(calls, 2);
+		assert.deepEqual(await entries(), beforeCombined, "both placements rolled back");
+		assert.deepEqual(await queue(), [queuedCombined], "the earlier input remains queued");
+		assert.deepEqual(await h.snapshot(Needs, context), savedNeeds, "staged card and ordinary changes rolled back");
+		const beforeRetry = inbox.waitingMetadata();
+		discard = false;
+		calls = 0;
+		await drainCombined();
+		await conv.waitForIdle(context);
+		assert.equal(calls, 2);
+		assert.deepEqual((await entries()).filter((entry) => entry.kind === combinedKind).map(({ data }) => data), [part(want)]);
+		assert.deepEqual(await queue(), []);
+		assert.deepEqual(await h.snapshot(Needs, context), savedNeeds, "the combined read consumes no stored needs or cards");
+		assert.ok(beforeRetry.every((wait) => inbox.stillWaiting(wait)), "the combined read neither answers nor replaces any wait");
+		assert.equal(await h.snapshot(Wakeups, context), undefined);
 	} finally {
 		for (const { id } of inbox.waitingMetadata()) inbox.answer(id, "done");
 		await Promise.all(pending);
@@ -2597,7 +3238,7 @@ step("live Inbox rows use committed SQLite scope and watcher evidence, then rech
 		finally { rmSync(home, { recursive: true, force: true }); }
 	}
 }
-step("queued SQLite placement corroborates real Inbox attempts with published task facts and rechecks them before rollback and retry");
+step("queued SQLite placement reads the combined Needs you part in the original transaction after writes, with rollback, retry and no consumption");
 
 await withWakeStore(async ({ commit, preview, read, restart }) => {
 	const inbox = new Inbox();
