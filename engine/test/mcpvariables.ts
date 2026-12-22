@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { KeychainObjects } from "../src/credentials.ts";
 import { McpServers, serverVariablesAccount } from "../src/mcp.ts";
 import { socketPathFor } from "../src/socket.ts";
-import { refusal, VariableValues } from "../src/variables.ts";
+import { refusal, type VariableObjects, VariableValues } from "../src/variables.ts";
 import { EngineClient, running, standInApp, stop, testKeychain, until } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
@@ -280,10 +280,13 @@ try {
 			assert.equal((await seen()).env.SERVER_TOKEN, `${TOKEN}-new`);
 			step("saving a server's other settings keeps its variables");
 
-			// A value the Keychain does not hold (a backup restored elsewhere): shown as not set once the engine starts again.
+			// A value the Keychain does not hold: shown as not set once the engine starts again. The rest are kept with the stamp
+			// the server's row in mcp.json names (docs/mcp.md, A write that lands late), so they are still its own (#1747).
 			await servers.setVariable("tok", "GONE", "soon");
 			await servers.stop();
-			await new KeychainObjects(SERVICE).write(serverVariablesAccount("tok"), { SERVER_TOKEN: `${TOKEN}-new` });
+			const stamp: unknown = saved().variablesBinding;
+			assert.ok(typeof stamp === "string", "the server's row names the stamp of its values");
+			await new VariableValues(new KeychainObjects(SERVICE)).writeStamped(serverVariablesAccount("tok"), { SERVER_TOKEN: `${TOKEN}-new` }, stamp, "the values");
 			servers = open();
 			servers.log = (...parts) => void logged.push(parts.join(" "));
 			await servers.start();
@@ -295,6 +298,52 @@ try {
 			assert.equal(env.SERVER_TOKEN, `${TOKEN}-new`);
 			assert.equal(env.GONE, undefined);
 			step("a variable whose value the Keychain lacks is shown as not set when the engine starts");
+
+			// The same value missing, but the rest kept with no stamp, changed under their stamp, or with another save's: they
+			// may be another program's, so none is given and nothing kept is changed (#1747). Kept in memory, not in the
+			// Keychain, and the server is off until its values are refused, so nothing is started. `own` is the control: with
+			// the row's stamp the same store loses only the missing one.
+			for (const how of ["own", "unstamped", "altered", "another"] as const) {
+				const folder = join(scratch, `kept-${how}`);
+				mkdirSync(folder);
+				const account = serverVariablesAccount("kept");
+				const items = new Map<string, object>();
+				const objects: VariableObjects = {
+					read: async (of) => structuredClone(items.get(of)) as Record<string, unknown> | undefined,
+					write: async (of, value) => void items.set(of, structuredClone(value)),
+					delete: async (of) => void items.delete(of),
+					exclusive: (_of, change) => change(),
+				};
+				const openKept = () => new McpServers(folder, credentials as never, new VariableValues(objects));
+				const program = { name: "Kept", transport: "stdio", command: process.execPath, args: [serverPath, `kept-${how}`, startsFile, scratch] };
+				let kept = openKept();
+				try {
+					const { id } = await kept.save({ ...program, enabled: false, variables: [{ name: "SERVER_TOKEN", value: "first value" }, { name: "GONE", value: "soon" }] });
+					assert.equal(id, "kept");
+					await kept.stop();
+					const [row] = JSON.parse(readFileSync(join(folder, "mcp.json"), "utf8")) as { variablesBinding: string }[];
+					const rest = { SERVER_TOKEN: "first value" };
+					if (how === "unstamped") await objects.write(account, rest);
+					else await new VariableValues(objects).writeStamped(account, rest, how === "another" ? randomUUID() : row!.variablesBinding, "the values");
+					if (how === "altered") items.set(account, { ...items.get(account), SERVER_TOKEN: "another value" });
+					const before = structuredClone(items.get(account));
+					kept = openKept();
+					await kept.start();
+					const shown = () => kept.list().find((s) => s.id === "kept")!;
+					assert.deepEqual(shown().variables, [{ name: "SERVER_TOKEN", set: how === "own" }, { name: "GONE", set: false }], how);
+					assert.equal(shown().variablesUnconfirmed, how === "own" ? undefined : true, how);
+					if (how !== "own") {
+						await kept.save({ ...program, id, enabled: true });
+						assert.equal(shown().status, "error", how);
+						assert.match(shown().error ?? "", /^It was not started, since pi² cannot tell its variables' values were set for this program/, how);
+					}
+					assert.deepEqual(starts(`kept-${how}`), [], `${how}: nothing was started`);
+					assert.deepEqual(items.get(account), before, `${how}: what is kept stays as it was`);
+				} finally {
+					await kept.stop();
+				}
+			}
+			step("values kept without the stamp of the server's row are not given to it, and stay kept");
 
 			const last = (await seen()).pid;
 			await servers.remove("tok");
