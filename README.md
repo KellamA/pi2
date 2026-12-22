@@ -1,3 +1,5 @@
+> **Development is paused indefinitely (22 December 2026).** pi²'s creator now uses [Pi Roam](https://pi.dev/roam), from the makers of the pi libraries pi² is built on, and is not working on pi². The last release, [0.8.19](https://github.com/KellamA/pi2/releases/tag/v0.8.19), still downloads and runs. The `main` branch holds later work that was never released. No fixes, releases or reviews are planned.
+
 
 <p align="center">
   <img src="docs/images/icon.png" width="112" alt="pi² icon">
