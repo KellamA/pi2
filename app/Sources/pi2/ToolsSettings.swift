@@ -8,6 +8,8 @@ struct ToolsSettings: View {
     @State private var adding = false
     /// The server whose variables are being looked at.
     @State private var variablesOf: McpServer?
+    /// The marked server whose token is being entered again (#1747), whether one is listed or not.
+    @State private var tokenFor: McpTokenEntry?
 
     var body: some View {
         Form {
@@ -26,6 +28,10 @@ struct ToolsSettings: View {
                                 Button("Variables…") { variablesOf = server }
                                     .help("Environment variables this server’s program is started with, such as a token it needs")
                             }
+                            if let entry = McpTokenEntry(server) {
+                                Button("Enter Token…") { tokenFor = entry }
+                                    .help("If this server needs an access token, give it again, for its address only")
+                            }
                             Button("Reconnect") { engine.perform("mcp.reconnect", ["id": server.id]) }
                             Button("Remove", role: .destructive) { engine.perform("mcp.delete", ["id": server.id]) }
                         }
@@ -34,6 +40,10 @@ struct ToolsSettings: View {
                         if let variables = server.variables, !variables.isEmpty {
                             Text("Variables: " + variables.map(\.name).joined(separator: ", "))
                                 .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                        }
+                        if let notice = server.entryNotice {
+                            Text(notice).font(.caption).foregroundStyle(Theme.warn)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         if let error = server.error {
                             Text(error).font(.caption).foregroundStyle(.red).lineLimit(3)
@@ -60,6 +70,7 @@ struct ToolsSettings: View {
         .settingsPage(.tools)
         .sheet(isPresented: $adding) { McpServerSheet(engine: engine) }
         .sheet(item: $variablesOf) { server in McpVariablesSheet(engine: engine, serverID: server.id) }
+        .sheet(item: $tokenFor) { entry in McpTokenSheet(engine: engine, entry: entry) }
         #if PI2_DEVELOPMENT
         .task {
             // The servers arrive a moment after the tab appears.
@@ -109,9 +120,13 @@ struct McpVariablesSheet: View {
                 Section {
                     Label("The server’s program can read these values, and so can whatever it starts.", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(Theme.warn)
+                    if let notice = server?.variablesNotice {
+                        Text(notice).font(.callout).foregroundStyle(Theme.warn)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     VariablesEditor(
-                        variables: server?.variables ?? [],
-                        unsetText: "no value: the server does not get it",
+                        variables: server?.variablesAsShown ?? [],
+                        unsetText: server?.unsetVariableText ?? "no value: the server does not get it",
                         removeHelp: "the server is started again without it",
                         onSet: { name, value in _ = try await engine.call("mcp.setVariable", ["id": serverID, "name": name, "value": value]) },
                         onRemove: { name in _ = try await engine.call("mcp.removeVariable", ["id": serverID, "name": name]) }
@@ -131,6 +146,73 @@ struct McpVariablesSheet: View {
             .padding(20)
         }
         .frame(width: 560, height: 380)
+    }
+}
+
+/// A marked server's access token, entered again in place (#1747): sent with `mcp.save` for that server alone, with its
+/// name, address and on or off as they are, and only while the engine still lists it as it was when this opened.
+struct McpTokenSheet: View {
+    let engine: EngineClient
+    let entry: McpTokenEntry
+    @State private var token = ""
+    @State private var error: String?
+    @State private var working = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    LabeledContent("Address") {
+                        Text(entry.url)
+                            .font(.system(.body, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    SecureField("Access token", text: $token, prompt: Text("Required"))
+                        .onSubmit(save)
+                } header: {
+                    Text("Token for \(entry.name)")
+                } footer: {
+                    Text("Sent to this address only, and kept in your macOS Keychain. The server's other settings stay as they are.").formFooter()
+                }
+            }
+            .formStyle(.grouped)
+            if let error { Text(error).font(.callout).foregroundStyle(.red).padding(.horizontal, 20) }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(working)
+                Button(working ? "Saving…" : "Save Token") { save() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(working || !McpTokenEntry.isGiven(token))
+            }
+            .padding(20)
+        }
+        .frame(width: 520, height: 300)
+    }
+
+    private func save() {
+        guard !working else { return }
+        let params: [String: Any]
+        switch entry.request(token: token, servers: engine.mcpServers) {
+        case .success(let request): params = request
+        case .failure(let refusal):
+            error = refusal.message
+            return
+        }
+        working = true
+        error = nil
+        Task {
+            defer { working = false }
+            do {
+                try await engine.call("mcp.save", params)
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
     }
 }
 

@@ -2,13 +2,63 @@
 // Backups: a folder holding a consistent copy of the database and the app's settings files, and the files agents
 // presented (`presented/`). Keys and sign-ins live in the Keychain and are not part of a backup.
 
-import { constants, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, cpSync, existsSync, ftruncateSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
+import { guardRestoredMcp, tokensListed } from "./mcp.ts";
+import { restoredEndpoints } from "./providers.ts";
 import { testSwitch } from "./testswitches.ts";
 
 const SETTINGS_FILES = ["endpoints.json", "added-models.json", "mcp.json", "settings.json", "credentials.json"];
+
+/**
+ * Makes a settings file of a backup safe to put in place (#1747): given the backup's text and the data folder's before
+ * the restore (undefined when it had none, or none that could be read), answers the text to restore. A backup holds
+ * where each row's secret is sent but not the secret, which stays in the Keychain under the row's id as it is now, and
+ * `credentials.json` cannot say which are there; so a row whose secret the data folder does not vouch for at the same
+ * destination is marked to send none until the person confirms it. `restoredIndex` is the backup's `credentials.json`
+ * (undefined for none), which may only add a mark, never vouch for a secret. A guard reads and writes no secret.
+ */
+export type RestoreGuard = (incoming: string, current: string | undefined, restoredIndex: string | undefined) => string;
+
+/**
+ * The settings files whose rows send a secret kept under their id, each with its guard. Each is put in place only as its
+ * guard answers: staged whole in a folder of the restore's own, then a hard link to that file made under its name, or,
+ * on a disk without them, the text written under its name made new and emptied if the write is cut off (`putNew`). A
+ * backup's file is restored only when it reads whole as a list (or holds nothing but blanks, which loads nothing), and so
+ * is what its guard answers (`wholeList`): a write cut off leaves a part of such a list, which no reader takes for one, so
+ * neither the backup's text nor part of it is ever in the data folder as a list unguarded, whether the restore ends, fails
+ * or is cut off. A file with more after its list, or no list, would be put back by its guard as it was, unmarked, and a
+ * part of it could read as a list: the restore refuses it before anything is staged or moved.
+ */
+const RESTORE_GUARDS: Readonly<Record<string, RestoreGuard>> = {
+	"endpoints.json": restoredEndpoints,
+	"mcp.json": (incoming, current, restoredIndex) => {
+		// A server kept unmarked while the restored index lists no token for it is marked as well: one kept since is not shown.
+		const guarded = guardRestoredMcp(current, incoming, tokensListed(restoredIndex));
+		// It answers text for any backup text; were it ever not to, nothing is restored rather than the file unguarded.
+		if (typeof guarded !== "string") throw new Error("That folder is not a pi2 backup");
+		return guarded;
+	},
+};
 const DATABASE = "session.sqlite";
+
+/**
+ * Whether a guarded file's text may be put in place (#1747): a list read whole, with nothing after it but blanks, or blanks
+ * alone (an empty file, as a cut-off write leaves one), which load nothing and of which no part loads anything.
+ */
+function wholeList(text: string): boolean {
+	if (/^[ \t\n\r]*$/.test(text)) return true;
+	try {
+		return Array.isArray(JSON.parse(text));
+	} catch {
+		return false;
+	}
+}
+
+/** The refusal of a guarded file that is not a whole list: by its name alone, never with any of its text. */
+const damaged = (name: string) => new Error(`That backup's ${name} is damaged, so the backup cannot be restored. Nothing in the data folder was changed.`);
+
 /**
  * The files agents presented (presented.ts, #946), which `pi2.presented` in the database names by their content: kept
  * with it, copied after it, so a backup holds every file its records name (a file added since is one more, unnamed).
@@ -221,9 +271,16 @@ export function tidyBackups(home: string, log: (...parts: unknown[]) => void): v
 
 /**
  * Replace the data in `home` with a backup. Only for when no engine is running. What was there is moved into a
- * `before-restore-…` folder inside `home`, not deleted. Returns that folder's path.
+ * `before-restore-…` folder inside `home`, not deleted: one made new for this restore, never one already there, so two
+ * restores in the same second keep their old copies apart. Returns that folder's path. The settings files in
+ * `RESTORE_GUARDS` are compared with the data folder's, and written as their guards say into a folder of this restore's
+ * own, before anything is moved; they are put in place from there. One that holds anything but a whole list or blanks
+ * refuses the restore, by its name alone, before the data folder's are read. The Keychain is left as it is: no key or token
+ * is read, removed or moved, and a mark a guard puts on stays until that row is saved with its secret again. `hooks`
+ * stand in for the clock, the disk's hard links and a file's write, for tests only.
  */
-export function restoreBackup(home: string, from: string): string {
+export function restoreBackup(home: string, from: string, hooks: RestoreHooks = {}): string {
+	const { at = new Date(), link = linkSync, write = (fd: number, text: string) => writeFileSync(fd, text) } = hooks;
 	// A copy cut off part way can already hold its manifest: the rename is its last step (#792).
 	if (from.replace(/\/+$/, "").endsWith(PARTIAL) || existsSync(join(from, OWNER))) {
 		throw new Error("That backup did not finish, so it cannot be restored. Choose a pi2-backup folder without “.partial” in its name.");
@@ -236,12 +293,138 @@ export function restoreBackup(home: string, from: string): string {
 	}
 	if (manifest.app !== "pi2" || !existsSync(join(from, DATABASE))) throw new Error("That folder is not a pi2 backup");
 	if (manifest.format !== 1) throw new Error("That backup was made by a newer version of pi2");
-	const aside = join(home, `before-restore-${stamp()}`);
-	mkdirSync(aside, { recursive: true });
-	for (const name of [DATABASE, `${DATABASE}-wal`, `${DATABASE}-shm`, ...SETTINGS_FILES, PRESENTED]) {
-		if (existsSync(join(home, name))) renameSync(join(home, name), join(aside, name));
+	// Worked out before anything is moved: a backup file that cannot be read, or is not a whole list, leaves the data
+	// folder as it was. Every one is read and checked before any of the data folder's is read.
+	const incoming = new Map<string, string>();
+	for (const name of Object.keys(RESTORE_GUARDS)) {
+		if (!existsSync(join(from, name))) continue;
+		const text = readFileSync(join(from, name), "utf8");
+		if (!wholeList(text)) throw damaged(name);
+		incoming.set(name, text);
 	}
-	for (const name of [DATABASE, ...SETTINGS_FILES]) if (existsSync(join(from, name))) cpSync(join(from, name), join(home, name));
-	if (existsSync(join(from, PRESENTED))) copyPresented(join(from, PRESENTED), join(home, PRESENTED));
-	return aside;
+	// The index of tokens the restore puts in place: none listed when it has none, or one that cannot be read.
+	let restoredIndex: string | undefined;
+	try {
+		restoredIndex = readFileSync(join(from, "credentials.json"), "utf8");
+	} catch {
+		restoredIndex = undefined;
+	}
+	const guarded = new Map<string, string>();
+	for (const [name, text] of incoming) {
+		let current: string | undefined;
+		try {
+			current = readFileSync(join(home, name), "utf8");
+		} catch {
+			// None, or none that can be read (a restore cut off once it had moved it aside): nothing in it is vouched for.
+			current = undefined;
+		}
+		const safe = RESTORE_GUARDS[name]!(text, current, restoredIndex);
+		// The last check before anything is staged: what is put in place is a whole list too, whatever a guard answered.
+		if (!wholeList(safe)) throw damaged(name);
+		guarded.set(name, safe);
+	}
+	// Staged whole before anything is moved: a write that fails leaves the data folder as it was. The folder is made new,
+	// with a name no other restore has (one cut off leaves its own, holding only guarded text, and is never reused).
+	const staging = mkdtempSync(join(home, ".restoring-"));
+	const staged = new Set<string>();
+	try {
+		for (const [name, text] of guarded) {
+			stage(join(staging, name), text);
+			staged.add(name);
+		}
+		const aside = asideFolder(home, at);
+		for (const name of [DATABASE, `${DATABASE}-wal`, `${DATABASE}-shm`, ...SETTINGS_FILES, PRESENTED]) {
+			if (present(join(home, name))) renameSync(join(home, name), join(aside, name));
+		}
+		for (const name of [DATABASE, ...SETTINGS_FILES]) {
+			const text = guarded.get(name);
+			if (text !== undefined) putNew(join(staging, name), join(home, name), text, link, write);
+			else if (!Object.hasOwn(RESTORE_GUARDS, name) && existsSync(join(from, name))) {
+				cpSync(join(from, name), join(home, name), { force: false, errorOnExist: true });
+			}
+		}
+		if (existsSync(join(from, PRESENTED))) copyPresented(join(from, PRESENTED), join(home, PRESENTED));
+		return aside;
+	} finally {
+		// Only what this restore made: its own files by name, then its folder if nothing else is in it.
+		// What cannot be removed stays under a name nothing reads, holding nothing unguarded.
+		for (const name of staged) {
+			try {
+				unlinkSync(join(staging, name));
+			} catch {}
+		}
+		try {
+			rmdirSync(staging);
+		} catch {}
+	}
+}
+
+/** Whether anything is under `path`, a link to nothing too, without following it. */
+function present(path: string): boolean {
+	try {
+		lstatSync(path);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * A new folder for what a restore moves aside: `before-restore-<date>-<time>`, or with `-2`, `-3`… after it when that
+ * name is taken by anything (a folder, a file, a link), which is left as it is and never written into.
+ */
+function asideFolder(home: string, at: Date): string {
+	const base = join(home, `before-restore-${stamp(at)}`);
+	for (let n = 1; n <= 1000; n++) {
+		const aside = n === 1 ? base : `${base}-${n}`;
+		try {
+			mkdirSync(aside);
+			return aside;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+	}
+	throw new Error(`Too many earlier restores' folders named like ${base}: move some of them elsewhere and restore again.`);
+}
+
+/** Writes a guarded file whole under a name made new (never one already there, which is not followed), only for its owner. */
+function stage(path: string, text: string): void {
+	const fd = openSync(path, "wx", 0o600);
+	try {
+		writeFileSync(fd, text);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** What a test stands in for in `restoreBackup`: the time its folder is named for, hard links, and a file's write. */
+export type RestoreHooks = { at?: Date; link?: (existing: string, path: string) => void; write?: (fd: number, text: string) => void };
+
+/**
+ * Puts a staged file in place under a name nothing holds: whatever is there by then (a file, a folder, a link) is never
+ * written over or followed, and the restore fails instead. A hard link to the staged file, whole, is made new or not at
+ * all. Where the disk has none, the file is written under its name made new (O_EXCL, which a link there refuses too);
+ * a write cut off is taken back through the file's own descriptor alone, so this file holds nothing, wherever it is by
+ * then. Nothing is removed by name: between a check that the name is still this file and a removal by it, another could
+ * take its place. So an empty file may stay under the name, which loads nothing and vouches for nothing at the next
+ * restore, and whatever took its place is left as it is.
+ */
+function putNew(staged: string, path: string, text: string, link: (existing: string, path: string) => void, write: (fd: number, text: string) => void): void {
+	try {
+		link(staged, path);
+		return;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
+	}
+	const fd = openSync(path, "wx", 0o600);
+	try {
+		write(fd, text);
+	} catch (error) {
+		try {
+			ftruncateSync(fd, 0);
+		} catch {}
+		throw error;
+	} finally {
+		closeSync(fd);
+	}
 }
