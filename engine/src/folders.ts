@@ -9,12 +9,26 @@
 //   a folder has one project at most and `projects.create` refuses a second;
 // - the folder of every agent not removed (templates and projects' agents), as the person set it;
 // - the folder of each of the RECENT_CONVERSATIONS newest conversations the person started (not a sub-chat, not a
-//   chat, not deleted), as it works now: set when it was made, or changed in its settings.
+//   chat, not deleted), as it works now: set when it was made, or changed in its settings. Not one pi² made a
+//   worktree for, by its record of that worktree, whatever the path says, even once the worktree or the conversation
+//   moved; a record that is there but damaged lets no conversation lend (#1254). Its folder is still offered when
+//   something else lends it.
 // A deleted project lends none of these, through itself, its agents or its conversations. Never a folder's contents,
 // never a parent of one, never a folder that is not there now, never the data folder or anything in it (pi²'s own
-// worktrees among them) or the scratch folders, by the path as used or once links are followed, nor a folder that
-// holds either (the home folder, `~/Library`, `/`), and never one whose path holds something shaped like a key, which
-// the masks of 5.7 would change (the phone could not send it back). Folders no project has come first, the one used last first; then those of projects, the same way.
+// worktrees among them) or the scratch folders, nor the worktree at a path pi²'s record names, by the path as used, once
+// links are followed, or anywhere on the way between (`realOutside`): each path used is followed a name at a time, every
+// link where it is met, and one whose way passes through any of those lends nothing (another name for the worktrees'
+// folder, then a link out on a branch; a chain of links into one; so too a fork of a managed conversation, which takes
+// its folder from the conversation it was forked from but has no record of its own, #1254), nor one whose way cannot be
+// told. The record knows a worktree only by its path: one moved by hand is not known at its new place. Never a folder
+// that holds the data folder or a scratch folder (the home folder, `~/Library`, `/`), though a way may pass through
+// one; nor one that would hold either once it is made (macOS empties `/tmp`, so after a restart the scratch folders are
+// not there until a command needs one), by the nearest folder on its way that is there (`placeOf`, #1254). Each of pi²'s
+// folders, each place on a way, and what a folder holds are told by identity on the disk (device and inode) as well as by text, since macOS gives a folder more names than one that realpath keeps as given
+// (`/System/Volumes/Data/…`, `/.nofollow/…`): so `/System/Volumes/Data` holds the data folder as `/` does (#1733); and
+// while the identity of one of pi²'s folders that is there cannot be read, nothing is offered. And never one whose path
+// holds something shaped like a key, which the masks of 5.7 would change (the phone could not send it back). Folders no
+// project has come first, the one used last first; then those of projects, the same way.
 // Every string of the answer is masked again on its way to a phone (remote.ts, `forDevice`), as everything sent to one
 // is. The answer a device was sent is kept for that device alone (remote.ts and answers.ts, `offeredToDevice`), and its
 // device row for `projects.create` takes a folder from that phone only by the exact text of one it was offered (4.2):
@@ -29,9 +43,12 @@
 // code, as the conversation's page draws a file link: markdown.js, `fileTarget`); by its text, and then once links are
 // followed, the file is under the folder; it is not inside a `.git`, nor in pi²'s data folder or a scratch folder (but
 // the worktree pi² made for this very conversation, or for the one a sub-chat works for, is its folder: not any other
-// in the data folder, #902); it is a regular file; git does not ignore it, and, in a folder that is no git repository,
-// no name on its path begins with a dot (`.env`, `.ssh/…`), the conversation's folder's own path included (a
-// conversation working in `~/.ssh` is shown none of it, #902); it has no other name (a hard link could make a file
+// in the data folder, #902), by its path, or by identity on the disk (device and inode) under another absolute name
+// macOS gives a folder that realpath keeps as given (`/System/Volumes/Data/…`, `/.nofollow/…`, #1254), a folder on its
+// way whose identity cannot be read counting as one of them, and every file but in its own worktree while the identity
+// of the data folder or the scratch folders cannot be read; it is a regular file; git does not ignore it, and, in a
+// folder that is no git repository, no name on its path begins with a dot (`.env`, `.ssh/…`), the conversation's
+// folder's own path included (a conversation working in `~/.ssh` is shown none of it, #902); it has no other name (a hard link could make a file
 // from anywhere on the volume look as if it were in the folder); it is at
 // most 256 KB; and it is UTF-8 text with no NUL. No refusal's words hold a path. The check and the read are of the same file: it is opened with no link followed anywhere
 // on its path (O_NOFOLLOW_ANY on macOS; on Linux the opened descriptor's own path is read back), without waiting on a
@@ -43,12 +60,18 @@
 // - Each conversation's folder, read from its AgentDoc once and then kept up to date from the documents' commits: a
 //   commit that changes the AgentDoc gives the new one, a retirement or a copy forgets it, and a read a commit
 //   overtook is not kept.
+// - Which conversations pi² made a worktree for, read from its record once and then kept up to date from its commits,
+//   as each conversation's folder is.
 // - The last answer of `projects.folders`, for OFFERED_MS, while what it was made of is the same: the folders used
-//   (projects', agents' and the recent conversations', each with when) and the projects' names and repositories, all
-//   in memory. A project deleted or renamed, an agent removed, a conversation deleted, moved or used, and the key
-//   differs. Before it is given again, each folder used that it offers is checked to have the real path it had, and
-//   each folder it offers to be a folder still (a system call each): one gone, moved behind a link, or a link pointed
-//   elsewhere makes it read everything again. What can be stale is only a repository's name read from `.git/config`,
+//   (projects', agents' and the recent conversations' but those pi² made a worktree for, each with when), the
+//   worktrees' folders the record names, and the projects' names and repositories, all in memory. A project deleted or
+//   renamed, an agent removed, a conversation deleted, moved or used, a worktree made or removed, and the key differs.
+//   Before it is given again, each folder used that it offers is judged again in full (`lent`) against pi²'s folders
+//   and their identities read again then: followed again on its way (`realOutside`), checked to have the real path it
+//   had and to hold none of pi²'s folders (`holdsOwn`), and each folder it offers to be a folder still (some system
+//   calls a name of each way): one gone, moved behind a link, a link pointed elsewhere, a way that now passes through
+//   pi²'s folders though it ends where it did, or the identity of the data folder, a scratch folder or a worktree the
+//   record names that cannot be read now, makes it read everything again, and then nothing is offered. What can be stale is only a repository's name read from `.git/config`,
 //   for OFFERED_MS.
 // - The files each conversation links to, by its folder and its newest entry: entries never change once committed, so
 //   while the newest is the same, so is what the transcript links to. A new entry, or another folder, reads the
@@ -56,10 +79,10 @@
 //   each request, so a file that became ignored, or moved out, is refused at once.
 // And a device may ask for at most PREVIEWS_PER_MINUTE files a minute: each runs git, and each is logged.
 
-import { constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { type BigIntStats, constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { AgentDoc, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import type { Client } from "./clients.ts";
 import { commandEnvironment } from "./environment.ts";
@@ -72,7 +95,7 @@ import { wireReadFolderOffers } from "./reach.ts";
 import { scratchRoot } from "./scratch.ts";
 import { type AgentProfile, Agents, Library, type Meta } from "./state.ts";
 import { toItem } from "./transcript.ts";
-import { allWorktrees } from "./worktrees.ts";
+import { allWorktrees, WORKTREES_KIND, worktreeRecord, worktreeRecordIn } from "./worktrees.ts";
 
 /** The most folders offered at once. */
 export const MAX_FOLDERS = 50;
@@ -86,6 +109,9 @@ export const OFFERED_MS = 5_000;
 export const LINKED_KEPT = 32;
 /** How many files a device may be shown in a minute (#902): a person tapping links, never a script reading a folder. */
 export const PREVIEWS_PER_MINUTE = 30;
+/** The most links followed, and names gone through, working out the way of one folder used (#1254): past it, it lends none. */
+export const MAX_LINKS = 32;
+export const MAX_NAMES = 128;
 
 // What a phone is told, and why.
 export const NOT_OFFERED = "That folder is not one your Mac offers for a new project. Choose one it offers, or make the project on the Mac.";
@@ -122,6 +148,10 @@ type Kept = {
 	cwds: Map<number, string | null>;
 	/** The reads of a conversation's AgentDoc under way: a commit to it marks them overtaken, and they are not kept. */
 	reading: Map<number, Set<{ overtaken: boolean }>>;
+	/** What pi²'s record of the worktrees it made says, kept up to date from its commits; undefined until read. */
+	managed?: Managed;
+	/** The reads of that record under way: a commit to it marks them overtaken, and they are not kept. */
+	readingManaged: Set<{ overtaken: boolean }>;
 	/** The last answer, what it was made of, and the folders used that it offers, each by the real path it had then. */
 	offered?: { key: string; at: number; folders: OfferedFolder[]; sources: [string, string][] };
 	/** By conversation, the files its transcript links to, as of its newest entry, read with its folder then. */
@@ -142,11 +172,18 @@ const cwdIn = (doc: unknown): string | null => {
  */
 export function keepFolders(engine: Engine, now: () => number = Date.now): void {
 	if (kept.has(engine)) return;
-	const state: Kept = { now, cwds: new Map(), reading: new Map(), linked: new Map() };
+	const state: Kept = { now, cwds: new Map(), reading: new Map(), readingManaged: new Set(), linked: new Map() };
 	kept.set(engine, state);
 	engine.harness().observeCommits({
 		advance: ({ changes }) => {
 			for (const change of changes) {
+				if ((change.type === "document" || change.type === "document.copy") && change.record.kind === WORKTREES_KIND) {
+					for (const read of state.readingManaged) read.overtaken = true;
+					// The whole record as committed; one retired or copied, or a change without its value, is read again when asked
+					// for, never taken for none.
+					state.managed = change.type === "document" && change.kind === "change" && change.value !== undefined ? managedIn(change.value) : undefined;
+					continue;
+				}
 				if ((change.type !== "document" && change.type !== "document.copy") || change.record.kind !== AGENT_DOC || change.conversationId === undefined) continue;
 				const id = Number(change.conversationId);
 				for (const read of state.reading.get(id) ?? []) read.overtaken = true;
@@ -158,6 +195,42 @@ export function keepFolders(engine: Engine, now: () => number = Date.now): void 
 		// Nothing more is seen of the documents, so nothing kept could be trusted.
 		end: () => void kept.delete(engine),
 	});
+}
+
+/**
+ * What pi²'s record of the worktrees it made says (#1254): the conversations it made one for, by id, or "all" when the
+ * record is there but damaged, so that a damaged record never reads as one naming none; and each worktree's folder.
+ */
+type Managed = { ids: ReadonlySet<string> | "all"; folders: string[] };
+
+/** What the record as stored says: undefined is no record, so no worktree. */
+const managedIn = (doc: unknown): Managed => {
+	if (doc === undefined) return { ids: new Set(), folders: [] };
+	const conversations = doc !== null && typeof doc === "object" ? (doc as { conversations?: unknown }).conversations : undefined;
+	if (conversations === null || typeof conversations !== "object" || Array.isArray(conversations)) return { ids: "all", folders: [] };
+	const folders: string[] = [];
+	for (const worktree of Object.values(conversations)) {
+		const path = worktree !== null && typeof worktree === "object" ? (worktree as { path?: unknown }).path : undefined;
+		if (typeof path === "string" && path.startsWith("/")) folders.push(path);
+	}
+	return { ids: new Set(Object.keys(conversations)), folders };
+};
+
+/** Whether conversation `id` may lend its folder: not when pi² made a worktree for it, nor when the record is damaged. */
+const lends = (managed: Managed, id: string) => managed.ids !== "all" && !managed.ids.has(id);
+
+/** What pi²'s record of its worktrees says: kept, or read from the record and kept unless a commit overtook the read. */
+async function managedOf(engine: Engine, keeping: Kept | undefined): Promise<Managed> {
+	if (keeping?.managed !== undefined) return keeping.managed;
+	const read = { overtaken: false };
+	keeping?.readingManaged.add(read);
+	try {
+		const managed = managedIn(await worktreeRecord(engine.harness(), engine.context()));
+		if (keeping !== undefined && !read.overtaken) keeping.managed = managed;
+		return managed;
+	} finally {
+		keeping?.readingManaged.delete(read);
+	}
 }
 
 /** Conversation `id`'s folder: kept, or read from its AgentDoc and kept unless a commit overtook the read. */
@@ -181,12 +254,13 @@ async function folderOf(engine: Engine, id: number, keeping: Kept | undefined): 
 }
 
 /**
- * Whether what an answer offered is still as it was: each folder used that it offers has the real path it had then (a
- * folder moved behind a link, or a link pointed elsewhere, has not), and each folder it offers is still a folder.
+ * Whether what an answer offered is still as it was: each folder used that it offers lends the real path it lent then,
+ * judged again in full against pi²'s folders as they are now (a folder moved behind a link, a link pointed elsewhere, or
+ * a way that came to pass through one of pi²'s folders by any name, has not), and each folder it offers is still a folder.
  */
-function stillThere(last: NonNullable<Kept["offered"]>): boolean {
+function stillThere(last: NonNullable<Kept["offered"]>, privates: Privates): boolean {
 	try {
-		return last.sources.every(([path, found]) => real(path) === found) && last.folders.every((folder) => statSync(folder.path).isDirectory());
+		return last.sources.every(([path, found]) => lent(path, privates) === found) && last.folders.every((folder) => statSync(folder.path).isDirectory());
 	} catch {
 		return false;
 	}
@@ -256,26 +330,220 @@ function usedFolders(all: Project[], agents: AgentProfile[], conversations: Reco
 	return { used, use, projects, started };
 }
 
+/** A folder's identity on the disk, `device:inode`, whatever name reaches it: undefined when nothing is there, null when it cannot be told. */
+function identity(path: string): string | null | undefined {
+	try {
+		const info = statSync(path, { bigint: true });
+		return `${info.dev}:${info.ino}`;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code === "ENOENT" || code === "ENOTDIR" ? undefined : null;
+	}
+}
+
+/**
+ * The identities of `path` (a real path) and of each folder on its way up to `/`, each read with no link followed; null
+ * when one cannot be read. One of pi²'s folders holds it, by whatever name macOS gives the way (`/System/Volumes/Data/…`,
+ * `/.nofollow/…`, another case), only if that folder's identity is among them (files.preview, #1254). A few system calls.
+ */
+function heldIn(path: string): Set<string> | null {
+	const found = new Set<string>();
+	for (let at = path; ; at = dirname(at)) {
+		try {
+			const info = lstatSync(at, { bigint: true });
+			found.add(`${info.dev}:${info.ino}`);
+		} catch {
+			return null;
+		}
+		if (dirname(at) === at) return found;
+	}
+}
+
+/**
+ * Where `folder`, which is not there, would be were it made now (#1254): `there`, the real path of the nearest place on
+ * its way that is there, and `path`, its names still missing after that; so that `/tmp/x` not made yet is known as
+ * `/private/tmp/x`, the real path it will have. Null when that cannot be told: a place that cannot be read, or a link
+ * that leads nowhere, which could come to lead anywhere.
+ */
+function placeOf(folder: string): { path: string; there: string } | null {
+	const missing: string[] = [];
+	for (let at = resolve(folder); ; at = dirname(at)) {
+		try {
+			lstatSync(at);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if ((code !== "ENOENT" && code !== "ENOTDIR") || at === dirname(at)) return null;
+			missing.unshift(basename(at));
+			continue;
+		}
+		const there = real(at);
+		return there === null ? null : { path: join(there, ...missing), there };
+	}
+}
+
+/**
+ * pi²'s own folders (#1254): `own`, the data folder and the scratch folders, each as given and by its real path, which no
+ * folder offered is in or holds; `ways`, those and the worktrees at the paths pi²'s record names, which no folder used
+ * may pass through on its way; and the identities of each (#1733), since macOS gives a folder more than one absolute
+ * name that realpath keeps as given (`/System/Volumes/Data/…` beside the ordinary one, `/.nofollow/…`), so that no
+ * comparison of text alone tells them. `ownNames`, each own folder's names from `/`, by which `holdsOwn` looks for it
+ * under a folder. For an own folder not there now, its real path is the one it would have, and `ownIds` and `ownNames`
+ * have the nearest folder on its way that is there, which will hold it (`placeOf`). `untold` when the identity of one
+ * that is there cannot be read, or where one not there would be: then no folder used lends any.
+ */
+type Privates = { own: string[]; ways: string[]; ownIds: Set<string>; wayIds: Set<string>; ownNames: string[][]; untold: boolean };
+
+export function privateFolders(home: string, worktrees: readonly string[], scratch = scratchRoot(home)): Privates {
+	const given = [home, scratch];
+	let untold = false;
+	// The real folders that would hold an own folder that is not there now.
+	const holders: string[] = [];
+	const placed = given.map((folder) => {
+		const found = real(folder);
+		if (found !== null) return found;
+		const place = placeOf(folder);
+		if (place === null) {
+			untold = true;
+			return folder;
+		}
+		holders.push(place.there);
+		return place.path;
+	});
+	const own = [...new Set([...given, ...placed])];
+	const ways = [...new Set([...own, ...worktrees, ...worktrees.map((folder) => real(folder) ?? folder)])];
+	const ids = (folders: readonly string[]) => {
+		const found = new Set<string>();
+		for (const folder of folders) {
+			const id = identity(folder);
+			if (id === null) untold = true;
+			else if (id !== undefined) found.add(id);
+		}
+		return found;
+	};
+	// The holders only among what `holdsOwn` looks for, never among the ways: a folder beside the own one, in the same
+	// holder (another folder in /tmp), lends as it does once the own one is there.
+	const ownIds = ids([...own, ...holders]);
+	const wayIds = ids(ways);
+	const ownNames = [...new Set([...own, ...holders].map((folder) => resolve(folder)))].map((folder) => folder.split("/").filter((name) => name !== ""));
+	return { own, ways, ownIds, wayIds, ownNames, untold };
+}
+
+/**
+ * Whether folder `found` (a real path) is or holds one of pi²'s own folders under another name (#1733), or, for one not
+ * there now, the nearest folder that will hold it (#1254): each tail of such a folder's names, from the whole path to
+ * its last name, is looked for under `found`, a name at a time with no link followed, and is one if its identity is one
+ * of theirs. So `/System/Volumes/Data`, or the home folder by that name,
+ * holds the data folder; a folder holding only a link to it, or a folder of the same name, does not. A name that is
+ * there but cannot be read counts as one, since what is under it cannot be told. `found` itself is read once, and then
+ * each name of a tail at most once.
+ */
+function holdsOwn(found: string, privates: Privates): boolean {
+	let top: BigIntStats;
+	try {
+		top = lstatSync(found, { bigint: true });
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code !== "ENOENT" && code !== "ENOTDIR";
+	}
+	for (const names of privates.ownNames) {
+		tails: for (let from = 0; from <= names.length; from++) {
+			let at = found;
+			try {
+				let info = top;
+				for (const name of names.slice(from)) {
+					at = at === "/" ? `/${name}` : `${at}/${name}`;
+					info = lstatSync(at, { bigint: true });
+					if (info.isSymbolicLink()) continue tails;
+				}
+				if (privates.ownIds.has(`${info.dev}:${info.ino}`)) return true;
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				if (code !== "ENOENT" && code !== "ENOTDIR") return true;
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * `path`'s real path, worked out a name at a time from `/`, each link followed where it is met, as the system does; or
+ * null when any place on its way is one of pi²'s `ways` or in one, or the way cannot be told: a name missing or
+ * unreadable, more than MAX_LINKS links or MAX_NAMES names, or the identity of one of those folders (#1254). Each place
+ * is taken by its real path and by its identity (#1733), so one of pi²'s folders reached by another name (a link, a
+ * chain of links, `/System/Volumes/Data/…`, `/.nofollow/…`, another case), or a link out of one, is found wherever on
+ * the way it is; passing through a folder that only holds one of them (the home folder) is no matter.
+ */
+export function realOutside(path: string, privates: Privates): string | null {
+	if (privates.untold || !path.startsWith("/")) return null;
+	const ways = privates.ways;
+	const inside = (place: string) => ways.some((folder) => within(place, folder));
+	const pending = path.split("/").reverse();
+	let at = "/";
+	let links = 0;
+	let names = 0;
+	while (pending.length > 0) {
+		const name = pending.pop()!;
+		if (name === "") continue;
+		if (++names > MAX_NAMES) return null;
+		if (name === ".") continue;
+		// `at` is a real path, so its parent is one too, and was passed on the way to it.
+		if (name === "..") {
+			at = dirname(at);
+			continue;
+		}
+		const next = at === "/" ? `/${name}` : `${at}/${name}`;
+		try {
+			const info = lstatSync(next, { bigint: true });
+			if (info.isSymbolicLink()) {
+				if (++links > MAX_LINKS || inside(next)) return null;
+				const target = readlinkSync(next);
+				if (target.startsWith("/")) at = "/";
+				pending.push(...target.split("/").reverse());
+				continue;
+			}
+			// One of pi²'s folders under any name: since each place before it was judged, a way into one meets it here.
+			if (privates.wayIds.has(`${info.dev}:${info.ino}`)) return null;
+		} catch {
+			return null;
+		}
+		// By its real path, which also gives a name written in another case as the folder's own.
+		const found = real(next);
+		if (found === null || inside(found)) return null;
+		at = found;
+	}
+	return inside(at) ? null : at;
+}
+
+/**
+ * The real path folder `path` used lends, or null for none. Never in pi²'s own folders, nor holding one (the home
+ * folder, `~/Library`, `/`): by the path as used, and once links are followed, since a folder in one can be a link out
+ * (a managed worktree's subfolder, #1464); nor by a way that passes through one, or a worktree pi² made, or cannot be
+ * told (#1254); nor by another name for either, by identity (#1733). Each path used is judged by itself, so a folder
+ * another path reaches safely is still offered by that one.
+ */
+export function lent(path: string, privates: Privates): string | null {
+	const found = real(path);
+	const mine = (one: string) => privates.own.some((folder) => within(one, folder) || within(folder, one));
+	if (found === null || mine(path) || mine(resolve(path)) || mine(found)) return null;
+	if (realOutside(path, privates) !== found || holdsOwn(found, privates) || maskKeys(found) !== found) return null;
+	try {
+		return statSync(found).isDirectory() ? found : null;
+	} catch {
+		return null;
+	}
+}
+
 /**
  * The folders to offer from what was used, each by its real path, in the order to show them, at most MAX_FOLDERS; with
  * the real path each folder used had, and the projects by their folders' real paths.
  */
-function chosenFolders(home: string, used: Map<string, number>, projects: Project[]) {
-	const given = [home, scratchRoot(home)];
-	const own = [...given, ...given.map((folder) => real(folder) ?? folder)];
+function chosenFolders(home: string, used: Map<string, number>, projects: Project[], worktrees: readonly string[]) {
+	const privates = privateFolders(home, worktrees);
 	const byReal = new Map<string, number>();
 	const resolved = new Map<string, string>();
 	for (const [path, at] of used) {
-		const found = real(path);
-		// Never in pi²'s own folders, nor holding one (the home folder, `~/Library`, `/`): by the path as used, and once
-		// links are followed, since a folder in one can be a link out (a managed worktree's subfolder, #1464).
-		const mine = (one: string) => own.some((folder) => within(one, folder) || within(folder, one));
-		if (found === null || mine(path) || mine(resolve(path)) || mine(found) || maskKeys(found) !== found) continue;
-		try {
-			if (!statSync(found).isDirectory()) continue;
-		} catch {
-			continue;
-		}
+		const found = lent(path, privates);
+		if (found === null) continue;
 		byReal.set(found, Math.max(byReal.get(found) ?? 0, at));
 		resolved.set(path, found);
 	}
@@ -287,8 +555,9 @@ function chosenFolders(home: string, used: Map<string, number>, projects: Projec
 
 /**
  * The paths `offeredFolders` would offer at this moment, read inside the commit `tx` that is about to let an agent read
- * a folder a paired phone added or allowed (#1464 and its security read): the projects, the agents, the library and
- * each recent conversation's folder all from that commit's own documents, so the whole set is worked out from one view
+ * a folder a paired phone added or allowed (#1464 and its security read): the projects, the agents, the library, pi²'s
+ * record of the worktrees it made (read without making it) and each recent conversation's folder all from that
+ * commit's own documents, so the whole set is worked out from one view
  * and from all of it, never from what is kept between requests nor from the last answer; each folder used is resolved
  * again on the disk. Only reads through `tx` are awaited: the caller checks and writes after it with nothing awaited.
  */
@@ -298,8 +567,11 @@ export async function offeredIn(tx: Tx, home: string | undefined = wired?.home):
 	const agents = Object.values((await tx.doc(Agents)).agents);
 	const { conversations } = await tx.doc(Library);
 	const { used, use, projects, started } = usedFolders(all, agents, conversations);
-	for (const [id, meta] of started) use(cwdIn(await tx.doc(AgentDoc, Number(id) as unknown as ConversationId)), meta.updatedAt);
-	return new Set(chosenFolders(home, used, projects).paths);
+	const managed = managedIn(await worktreeRecordIn(tx));
+	for (const [id, meta] of started) {
+		if (lends(managed, id)) use(cwdIn(await tx.doc(AgentDoc, Number(id) as unknown as ConversationId)), meta.updatedAt);
+	}
+	return new Set(chosenFolders(home, used, projects, managed.folders).paths);
 }
 
 /** The folders the Mac offers a phone for a new project now, in the order to show them (see the top of this file). */
@@ -307,7 +579,8 @@ export async function offeredFolders(engine: Engine | undefined = wired): Promis
 	if (engine === undefined) return [];
 	const { used, use, projects, started } = usedFolders(Object.values(allProjects()), Object.values(engine.agents()), engine.library().conversations);
 	const keeping = kept.get(engine);
-	for (const [id, meta] of started) use(await folderOf(engine, Number(id), keeping), meta.updatedAt);
+	const managed = await managedOf(engine, keeping);
+	for (const [id, meta] of started) if (lends(managed, id)) use(await folderOf(engine, Number(id), keeping), meta.updatedAt);
 	// Folders of conversations no longer among the newest are forgotten now and then: read again should they come back.
 	if (keeping !== undefined && keeping.cwds.size > 2 * RECENT_CONVERSATIONS) {
 		const recent = new Set(started.map(([id]) => Number(id)));
@@ -317,13 +590,20 @@ export async function offeredFolders(engine: Engine | undefined = wired): Promis
 	// and each folder it offers is still a folder.
 	const key = JSON.stringify([
 		[...used],
+		managed.folders,
 		projects.filter((project) => project.folder !== null).map((project) => [project.folder, project.name, project.repository?.owner ?? null, project.repository?.name ?? null]),
 	]);
 	const last = keeping?.offered;
-	if (keeping !== undefined && last !== undefined && last.key === key && keeping.now() - last.at < OFFERED_MS && stillThere(last)) {
+	if (
+		keeping !== undefined &&
+		last !== undefined &&
+		last.key === key &&
+		keeping.now() - last.at < OFFERED_MS &&
+		stillThere(last, privateFolders(engine.home, managed.folders))
+	) {
 		return last.folders.map((folder) => ({ ...folder }));
 	}
-	const { paths, resolved, projectOf } = chosenFolders(engine.home, used, projects);
+	const { paths, resolved, projectOf } = chosenFolders(engine.home, used, projects, managed.folders);
 	const offered = paths.map((path) => {
 		const project = projectOf.get(path);
 		const repository = project?.repository != null ? `${project.repository.owner}/${project.repository.name}` : repositoryOf(path);
@@ -484,16 +764,21 @@ async function linkedFiles(engine: Engine, id: number, conv: Conversation, folde
 
 /**
  * Whether `folder` (a real path) is in the worktree pi² made for conversation `id`, or, for a sub-chat, for the
- * conversation it works for, whose folder it joins: by pi²'s record of each, never by where the folder is (#902).
+ * conversation it works for, whose folder it joins: by pi²'s record of each, never by where the folder is (#902). In it by
+ * its text, or by identity under another name macOS gives it (`/System/Volumes/Data/…`, #1254): the worktree is then
+ * one of the folders on `folder`'s way.
  */
 async function inOwnWorktree(engine: Engine, id: number, folder: string, data: string): Promise<boolean> {
 	const conversations = engine.library().conversations;
 	const made = await allWorktrees(engine.harness(), engine.context());
+	const way = heldIn(folder);
 	let at: number | undefined = id;
 	for (let hops = 0; at !== undefined && hops < 16; hops++) {
 		const worktree = made[String(at)];
 		const path = typeof worktree?.path === "string" ? real(worktree.path) : null;
-		if (path !== null && path.startsWith(`${data}/worktrees/`) && within(folder, path)) return true;
+		const known = path === null ? null : identity(path);
+		const inIt = path !== null && (within(folder, path) || (typeof known === "string" && way?.has(known) === true));
+		if (path !== null && path.startsWith(`${data}/worktrees/`) && inIt) return true;
 		at = conversations[String(at)]?.parent;
 	}
 	return false;
@@ -533,9 +818,17 @@ export async function previewFile(params: Record<string, unknown>, engine: Engin
 	if (relative.split("/").includes(".git")) throw new Error(IN_GIT);
 	// pi²'s data folder (its settings, endpoints and MCP servers' command lines, 5.7) and the scratch folders, but for the
 	// conversation's own worktree there, which is its folder: never another conversation's, nor a folder holding several.
+	// By text, and by identity (#1254), since realpath keeps another absolute name macOS gives a folder as it was given
+	// (`/System/Volumes/Data/…`, `/.nofollow/…`): one of them is in the file's way by any name. Where the identity of one
+	// of them that is there, or of a folder on the file's way, cannot be read, the file counts as in them.
 	const data = real(engine.home) ?? engine.home;
 	const pi2Own = [data, real(scratchRoot(engine.home)) ?? scratchRoot(engine.home)];
-	if (pi2Own.some((own) => within(file, own)) && !(await inOwnWorktree(engine, id as number, realFolder, data))) throw new Error(IN_PI2);
+	const way = heldIn(file);
+	const inPi2 = pi2Own.some((own) => {
+		const known = identity(own);
+		return within(file, own) || known === null || way === null || (known !== undefined && way.has(known));
+	});
+	if (inPi2 && !(await inOwnWorktree(engine, id as number, realFolder, data))) throw new Error(IN_PI2);
 	const checked = lstatSync(file, { bigint: true });
 	if (!checked.isFile()) throw new Error(NOT_A_FILE);
 	// git before the size and the other name, so that nothing is said of a file git ignores.

@@ -7,9 +7,9 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { appendFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { AgentDoc, type Tx } from "@earendil-works/pi-durable";
 import { folderOfferedTo, offeredToDevice } from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
@@ -23,9 +23,11 @@ import {
 	IN_GIT,
 	IN_PI2,
 	keepFolders,
+	lent,
 	linkPath,
 	linkTargets,
 	MAX_FOLDERS,
+	MAX_NAMES,
 	MAX_PREVIEW,
 	MISSING,
 	NO_FOLDER,
@@ -36,11 +38,13 @@ import {
 	NOT_TEXT,
 	OFFERED_MS,
 	OUTSIDE,
+	offeredFolder,
 	offeredFolders,
 	offeredIn,
 	PREVIEWS_PER_MINUTE,
 	previewCounted,
 	previewFile,
+	privateFolders,
 	TOO_MANY_PREVIEWS,
 	tooLarge,
 } from "../src/folders.ts";
@@ -215,7 +219,8 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 			},
 		}),
 		context: () => ({}) as never,
-		harness: () => ({ snapshot: async (_doc: unknown, id: number) => ({ cwd: cwds[String(id)] ?? null }) }) as never,
+		// pi²'s record of the worktrees it made: none here (a record that is there but damaged would let no conversation lend).
+		harness: () => ({ snapshot: async (doc: unknown, id: number) => (doc === AgentDoc ? { cwd: cwds[String(id)] ?? null } : undefined) }) as never,
 	} as unknown as Engine;
 	const offered = (await offeredFolders(offering)).map((folder) => folder.path);
 	assert.deepEqual(offered, [top, agentFolder], "a top-level conversation's and an agent's, the one used last first");
@@ -263,7 +268,9 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 		library: () => ({ conversations }),
 		context: () => ({}),
 		harness: () => ({
-			snapshot: async (_doc: unknown, id: number) => {
+			snapshot: async (doc: unknown, id: number) => {
+				// pi²'s record of the worktrees it made, here none: read once, then kept from its commits.
+				if (doc !== AgentDoc) return { conversations: {} };
 				snapshots++;
 				const cwd = cwds[String(id)];
 				const then = during;
@@ -291,6 +298,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 			if (definition === Library) return { conversations };
 			return { cwd: txCwds[String(id)] };
 		},
+		existingDoc: async () => undefined,
 	} as unknown as Tx;
 	const inCommit = async () => [...(await offeredIn(tx, standHome))];
 	assert.deepEqual(await inCommit(), [first, second, third], "in a commit, complete before anything was kept (#1464)");
@@ -455,15 +463,609 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 		agents: () => ({}),
 		library: () => ({ conversations }),
 		context: () => ({}),
-		harness: () => ({ snapshot: async (_doc: unknown, id: number) => ({ cwd: cwds[String(id)] }) }),
+		harness: () => ({ snapshot: async (doc: unknown, id: number) => (doc === AgentDoc ? { cwd: cwds[String(id)] } : undefined) }),
 	} as unknown as Engine;
 	const tx = {
 		doc: async (definition: unknown, id?: number) =>
 			definition === Projects ? { projects: {} } : definition === Agents ? { agents: {} } : definition === Library ? { conversations } : { cwd: cwds[String(id)] },
+		existingDoc: async () => undefined,
 	} as unknown as Tx;
 	assert.deepEqual((await offeredFolders(stand)).map((folder) => folder.path), [elsewhere], "what a phone is sent");
 	assert.deepEqual([...(await offeredIn(tx, standHome))], [elsewhere], "what is offered in a commit");
 	step("a folder in one of pi²'s managed worktrees that is a link out is not offered, to the picker nor in a commit");
+}
+
+{
+	// A conversation pi² made a worktree for lends no folder, to the picker nor in a commit, by pi²'s record of that
+	// worktree, whatever its path says (#1254, the second read of #1506): here one reached through another name for the
+	// worktrees' folder, then a link out on its branch, which a check of the path as used and once links are followed
+	// cannot tell from a folder outside pi²'s. A folder something else lends is offered still, and the record coming or
+	// going is followed at once, the picker's kept answer included. All in this test's own temporary folders.
+	const aliased = join(work, "aliased");
+	const [outsideFolder, second, third] = ["outside", "second", "third"].map((name) => join(aliased, name));
+	for (const folder of [outsideFolder, second, third]) mkdirSync(folder, { recursive: true });
+	const checkout = join(standHome, "worktrees", "repo-3", "branch");
+	mkdirSync(checkout, { recursive: true });
+	symlinkSync(outsideFolder, join(checkout, "linked"));
+	const alias = join(aliased, "another-name-for-worktrees");
+	symlinkSync(join(standHome, "worktrees"), alias);
+	const viaAlias = join(alias, "repo-3", "branch", "linked");
+	assert.equal(realpathSync(viaAlias), outsideFolder);
+	const meta = (updatedAt: number) => ({ title: "", createdAt: 0, updatedAt, access: "read" });
+	const conversations = { "1": meta(40), "2": meta(30), "3": meta(20) };
+	const cwds: Record<string, string> = { "1": viaAlias, "2": second, "3": third };
+	const record = (path: string) => ({ path, branch: "branch", repo: join(aliased, "repo"), origin: third, base: null, baseCommit: "0", createdAt: 0 });
+	let records: Record<string, unknown> = { "1": record(checkout), "2": record(checkout) };
+	// The second folder is an agent's too, used before the conversations: offered whatever conversation 2 lends.
+	const agents = { a: { id: "a", cwd: second, createdAt: 5 } };
+	let clock = 2_000_000;
+	let recordReads = 0;
+	let observer: { advance(publication: unknown, context: unknown): void } | undefined;
+	const stand = {
+		home: standHome,
+		agents: () => agents,
+		library: () => ({ conversations }),
+		context: () => ({}),
+		harness: () => ({
+			snapshot: async (doc: unknown, id: unknown) => (doc === AgentDoc ? { cwd: cwds[String(id)] } : (recordReads++, { conversations: records })),
+			observeCommits: (given: typeof observer) => {
+				observer = given;
+				return { detach() {} };
+			},
+		}),
+	} as unknown as Engine;
+	keepFolders(stand, () => clock);
+	const made: unknown[] = [];
+	const tx = {
+		doc: async (definition: unknown, id?: number) => {
+			if (definition === Projects) return { projects: {} };
+			if (definition === Agents) return { agents };
+			if (definition === Library) return { conversations };
+			if (definition === AgentDoc) return { cwd: cwds[String(id)] };
+			made.push(definition);
+			return { conversations: records };
+		},
+		existingDoc: async () => ({ conversations: records }),
+	} as unknown as Tx;
+	const picker = async () => (await offeredFolders(stand)).map((folder) => folder.path);
+	const inCommit = async () => [...(await offeredIn(tx, standHome))];
+	assert.deepEqual(await picker(), [third, second], "what a phone is sent: no managed conversation's, the agent's still");
+	assert.equal(recordReads, 1);
+	assert.deepEqual(await inCommit(), [third, second], "what is offered in a commit");
+	assert.deepEqual(made, [], "the record read in the commit without making it");
+	const worktreesCommit = (value: Record<string, unknown> | undefined) =>
+		observer!.advance(
+			{ seq: 1, changes: [value === undefined ? { type: "document", kind: "retire", record: { kind: "pi2.worktrees" } } : { type: "document", kind: "change", record: { kind: "pi2.worktrees" }, value: { conversations: value } }] },
+			{},
+		);
+	// Conversation 2's worktree removed: it lends its folder again, as it was used last, within the kept answer's life.
+	records = { "1": record(checkout) };
+	worktreesCommit(records);
+	assert.deepEqual(await picker(), [second, third], "a conversation whose worktree record went lends again at once");
+	assert.deepEqual(await inCommit(), [second, third]);
+	records = { "1": record(checkout), "2": record(checkout) };
+	worktreesCommit(records);
+	assert.deepEqual(await picker(), [third, second], "and lends none at once once it has one again");
+	assert.deepEqual(await inCommit(), [third, second]);
+	assert.equal(recordReads, 1, "the record kept from its commits");
+	// The record retired: read again, never taken for none.
+	worktreesCommit(undefined);
+	clock += 1;
+	assert.deepEqual(await picker(), [third, second], "a retired record is read again");
+	assert.equal(recordReads, 2);
+	assert.deepEqual(made, []);
+	step("a conversation pi² made a worktree for lends no folder to the picker nor in a commit, by its record, through another name for the worktrees' folder and a link out too; another source's folder is kept, and the record's changes are followed at once");
+}
+
+{
+	// A fork of a conversation pi² made a worktree for takes that conversation's folder, its AgentDoc copied as it stood at
+	// the fork (pi durable's `fork: "asOf"`), and pi²'s record names no worktree for the fork (#1254, the read of
+	// 1094891). So each folder used is judged by its whole way, a name at a time, to the picker, its kept answer and in a
+	// commit alike: a way through another name for the worktrees' folder or a chain of links to it, then a link out; one
+	// into a worktree the record names that was moved out of the data folder; one that cannot be told within MAX_NAMES.
+	// The same folder reached by an ordinary way (through this test's folder, which holds the data folder) is offered,
+	// and stops being so once that way passes through a worktree, its end the same. A damaged record lets no
+	// conversation lend. All in this test's own temporary folders.
+	const base = join(work, "ways");
+	const [outsideFolder, plain, moved, third] = ["outside", "plain", "moved", "third"].map((name) => join(base, name));
+	for (const folder of [outsideFolder, plain, moved, third]) mkdirSync(folder, { recursive: true });
+	const checkout = join(standHome, "worktrees", "repo-4", "branch");
+	mkdirSync(checkout, { recursive: true });
+	for (const folder of [checkout, plain, moved]) symlinkSync(outsideFolder, join(folder, "out"));
+	symlinkSync(join(standHome, "worktrees"), join(base, "alias"));
+	symlinkSync(join(base, "alias"), join(base, "chain-2"));
+	symlinkSync("chain-2", join(base, "chain-1"));
+	symlinkSync(plain, join(base, "hop"));
+	const viaAlias = join(base, "alias", "repo-4", "branch", "out");
+	const viaChain = join(base, "chain-1", "repo-4", "branch", "out");
+	const viaHop = join(base, "hop", "out");
+	const tooLong = `${plain}${"/.".repeat(MAX_NAMES)}`;
+	for (const path of [viaAlias, viaChain, viaHop]) assert.equal(realpathSync(path), outsideFolder);
+	assert.equal(realpathSync(tooLong), plain);
+	const meta = (updatedAt: number) => ({ title: "", createdAt: 0, updatedAt, access: "read" });
+	// 1 has the worktree, 2 and 3 are its forks; 6 had one that was moved out of the data folder, 5 is its fork, 7 a
+	// conversation set in a link out of it; 8's way is too long to tell.
+	const conversations: Record<string, unknown> = { "1": meta(90), "2": meta(80), "3": meta(70), "5": meta(60), "6": meta(50), "7": meta(40), "8": meta(30) };
+	const cwds: Record<string, string> = { "1": viaAlias, "2": viaAlias, "3": viaChain, "4": viaHop, "5": moved, "6": moved, "7": join(moved, "out"), "8": tooLong };
+	const record = (path: string) => ({ path, branch: "branch", repo: join(base, "repo"), origin: third, base: null, baseCommit: "0", createdAt: 0 });
+	const valid = { conversations: { "1": record(checkout), "6": record(moved) } };
+	let recordDoc: unknown = valid;
+	const agents = { a: { id: "a", cwd: third, createdAt: 5 } };
+	let clock = 3_000_000;
+	let observer: { advance(publication: unknown, context: unknown): void } | undefined;
+	const stand = {
+		home: standHome,
+		agents: () => agents,
+		library: () => ({ conversations }),
+		context: () => ({}),
+		harness: () => ({
+			snapshot: async (doc: unknown, id: unknown) => (doc === AgentDoc ? { cwd: cwds[String(id)] } : recordDoc),
+			observeCommits: (given: typeof observer) => {
+				observer = given;
+				return { detach() {} };
+			},
+		}),
+	} as unknown as Engine;
+	keepFolders(stand, () => clock);
+	const tx = {
+		doc: async (definition: unknown, id?: number) => {
+			if (definition === Projects) return { projects: {} };
+			if (definition === Agents) return { agents };
+			if (definition === Library) return { conversations };
+			if (definition === AgentDoc) return { cwd: cwds[String(id)] };
+			throw new Error("the record is not made in a commit");
+		},
+		existingDoc: async () => recordDoc,
+	} as unknown as Tx;
+	const picker = async () => (await offeredFolders(stand)).map((folder) => folder.path);
+	const inCommit = async () => [...(await offeredIn(tx, standHome))];
+	const both = async (expected: string[], why: string) => {
+		assert.deepEqual(await picker(), expected, `${why}: what a phone is sent`);
+		assert.deepEqual(await inCommit(), expected, `${why}: what is offered in a commit`);
+	};
+	await both([third], "no fork's way through the worktrees, nor a moved worktree's, nor one too long to tell; the agent's still");
+	// An ordinary way to the same folder, through a folder that holds the data folder: offered.
+	conversations["4"] = meta(100);
+	await both([outsideFolder, third], "the same folder by an ordinary way");
+	// That way now passes through a worktree, its end the same, within the kept answer's life and with nothing else
+	// changed: not offered, the kept answer included.
+	rmSync(join(base, "hop"));
+	symlinkSync(checkout, join(base, "hop"));
+	assert.equal(realpathSync(viaHop), outsideFolder);
+	await both([third], "a way that came to pass through a worktree, ending where it did");
+	rmSync(join(base, "hop"));
+	symlinkSync(plain, join(base, "hop"));
+	clock += OFFERED_MS;
+	await both([outsideFolder, third], "the ordinary way again");
+	// A damaged record, committed or read: no conversation lends, the agent's folder is still offered.
+	const worktreesCommit = (value: unknown) => observer!.advance({ seq: 1, changes: [{ type: "document", kind: "change", record: { kind: "pi2.worktrees" }, value }] }, {});
+	for (const damaged of [{ conversations: null }, { conversations: [] }, {}, "junk", null]) {
+		recordDoc = damaged;
+		worktreesCommit(damaged);
+		await both([third], `a damaged record, ${JSON.stringify(damaged)}, committed`);
+		observer!.advance({ seq: 1, changes: [{ type: "document", kind: "retire", record: { kind: "pi2.worktrees" } }] }, {});
+		await both([third], `a damaged record, ${JSON.stringify(damaged)}, read`);
+		recordDoc = valid;
+		worktreesCommit(valid);
+		await both([outsideFolder, third], "the record whole again");
+	}
+	step("a fork of a managed conversation, which has its folder and no record, lends none by a way through the worktrees (another name, a chain of links, a link out), nor does one into a moved worktree or one too long to tell; the same folder by an ordinary way is offered until that way passes through a worktree, kept answer included; a damaged record lets no conversation lend");
+}
+
+// The other absolute names macOS gives a folder that realpath keeps as given (#1733), and whether `alias` is one here.
+const prefixes = ["/System/Volumes/Data", "/.nofollow"];
+const sameFolder = (alias: string, path: string) => {
+	try {
+		const [a, b] = [statSync(alias, { bigint: true }), statSync(path, { bigint: true })];
+		return a.dev === b.dev && a.ino === b.ino && realpathSync.native(alias) !== realpathSync.native(path);
+	} catch {
+		return false;
+	}
+};
+
+{
+	// macOS gives every folder on the data volume a second absolute name under /System/Volumes/Data, and every folder one
+	// under /.nofollow, and realpath keeps either name as given (#1733, a review of #1254). So pi²'s folders are told by
+	// their identity on the disk, device and inode, wherever on a way they are met, and so is a folder that holds one under
+	// another name; the case of a name is no matter either. Ordinary folders beside them are offered still, by either name,
+	// to the picker, its kept answer, in a commit and when a phone's project is made. A name this Mac does not give is
+	// skipped, and said so. All in this test's own temporary folders.
+	const base = join(work, "aliases");
+	const [outsideFolder, neighbour, plain, moved, third] = ["outside", "neighbour", "plain", "moved", "third"].map((name) => join(base, name));
+	for (const folder of [outsideFolder, neighbour, plain, moved, third]) mkdirSync(folder, { recursive: true });
+	const checkout = join(standHome, "worktrees", "repo-5", "branch");
+	mkdirSync(checkout, { recursive: true });
+	for (const folder of [checkout, moved, plain]) symlinkSync(outsideFolder, join(folder, "out"));
+	mkdirSync(standScratch, { recursive: true });
+	// In the neighbour, a folder named as the data folder is and a link to the data folder: neither makes it hold that.
+	mkdirSync(join(neighbour, basename(standHome)));
+	symlinkSync(standHome, join(neighbour, "to-data"));
+	symlinkSync(join(base, "loop"), join(base, "loop"));
+	const meta = (updatedAt: number) => ({ title: "", createdAt: 0, updatedAt, access: "read" });
+	let conversations: Record<string, unknown> = {};
+	let cwds: Record<string, string> = {};
+	const record = (path: string) => ({ path, branch: "branch", repo: join(base, "repo"), origin: third, base: null, baseCommit: "0", createdAt: 0 });
+	const valid = { conversations: { "90": record(checkout), "91": record(moved) } };
+	let recordDoc: unknown = valid;
+	const agents = { a: { id: "a", cwd: third, createdAt: 5 } };
+	let clock = 4_000_000;
+	let observer: { advance(publication: unknown, context: unknown): void } | undefined;
+	const stand = {
+		home: standHome,
+		agents: () => agents,
+		library: () => ({ conversations }),
+		context: () => ({}),
+		harness: () => ({
+			snapshot: async (doc: unknown, id: unknown) => (doc === AgentDoc ? { cwd: cwds[String(id)] } : recordDoc),
+			observeCommits: (given: typeof observer) => {
+				observer = given;
+				return { detach() {} };
+			},
+		}),
+	} as unknown as Engine;
+	keepFolders(stand, () => clock);
+	folders({} as never, stand);
+	const tx = {
+		doc: async (definition: unknown, id?: number) => {
+			if (definition === Projects) return { projects: {} };
+			if (definition === Agents) return { agents };
+			if (definition === Library) return { conversations };
+			if (definition === AgentDoc) return { cwd: cwds[String(id)] };
+			throw new Error("the record is not made in a commit");
+		},
+		existingDoc: async () => recordDoc,
+	} as unknown as Tx;
+	const picker = async () => (await offeredFolders(stand)).map((folder) => folder.path);
+	const both = async (expected: string[], why: string) => {
+		assert.deepEqual(await picker(), expected, `${why}: what a phone is sent`);
+		assert.deepEqual([...(await offeredIn(tx, standHome))], expected, `${why}: what is offered in a commit`);
+	};
+	const worktreesCommit = (value: unknown) => observer!.advance({ seq: 1, changes: [{ type: "document", kind: "change", record: { kind: "pi2.worktrees" }, value }] }, {});
+
+	// The same folders by their ordinary names: the neighbour, the way through `hop` and the agent's.
+	symlinkSync(plain, join(base, "hop"));
+	conversations = { "1": meta(30), "2": meta(20), "3": meta(100) };
+	cwds = { "1": neighbour, "2": join(base, "hop", "out"), "3": standHome };
+	await both([neighbour, outsideFolder, third], "ordinary names");
+
+	let tried = 0;
+	for (const prefix of prefixes) {
+		if (!sameFolder(`${prefix}${base}`, base)) {
+			console.log(`skip this Mac gives its folders no second name under ${prefix}, so that alias is not tried`);
+			continue;
+		}
+		tried++;
+		const alias = (path: string) => `${prefix}${path}`;
+		const aliasNeighbour = realpathSync.native(alias(neighbour));
+		assert.notEqual(aliasNeighbour, neighbour, "realpath keeps the other name");
+		const via = join(base, `via-${tried}`);
+		symlinkSync(alias(join(standHome, "worktrees")), via);
+		// Each scenario's own conversations: the stand-in keeps each conversation's folder by its id.
+		const id = (n: number) => String(tried * 100 + n);
+		const used: [number, string][] = [
+			[30, aliasNeighbour],
+			[20, neighbour],
+			[15, join(base, "hop", "out")],
+			[90, alias(standHome)],
+			[89, alias(realpathSync(standScratch))],
+			[88, alias(work)],
+			[87, prefix],
+			[86, alias(join(checkout, "out"))],
+			[85, alias(join(moved, "out"))],
+			[84, join(via, "repo-5", "branch", "out")],
+			[83, alias(join(standHome, "worktrees"))],
+		];
+		const upper = alias(standHome).toUpperCase();
+		if (sameFolder(upper, standHome)) used.push([82, upper]);
+		else console.log(`skip names here are told apart by case, so the data folder's in capitals under ${prefix} is not tried`);
+		conversations = Object.fromEntries(used.map(([n]) => [id(n), meta(n)]));
+		cwds = Object.fromEntries(used.map(([n, path]) => [id(n), path]));
+		// Under /.nofollow the system follows no link, so a way through one ends nowhere, and is refused as such.
+		const endsAt = (path: string) => {
+			try {
+				return realpathSync(path);
+			} catch {
+				return null;
+			}
+		};
+		const follows = endsAt(alias(join(plain, "out"))) === outsideFolder;
+		if (!follows) console.log(`skip no link is followed under ${prefix}, so its ways through a link end nowhere and are not tried as ways out`);
+		for (const n of [86, 85, 84]) assert.equal(endsAt(cwds[id(n)]!), follows ? outsideFolder : null, `${cwds[id(n)]} ends outside`);
+		clock += OFFERED_MS;
+		const ordinary = [aliasNeighbour, neighbour, outsideFolder, third];
+		await both(
+			ordinary,
+			`under ${prefix}: not the data folder, a scratch folder, a folder holding them, a link out of a worktree, nor a way through the worktrees' folder, each by that name; the neighbour by either name`,
+		);
+		await assert.rejects(offeredFolder(alias(standHome)), { message: NOT_OFFERED }, "a phone's project in the data folder by that name");
+		await assert.rejects(offeredFolder(prefix), { message: NOT_OFFERED }, "nor in the folder that holds it under that name");
+		assert.equal(await offeredFolder(aliasNeighbour), aliasNeighbour, "the neighbour by that name is one");
+		// A way that came to pass through a worktree by that name, ending where it did, within the kept answer's life.
+		rmSync(join(base, "hop"));
+		symlinkSync(alias(checkout), join(base, "hop"));
+		assert.equal(endsAt(join(base, "hop", "out")), follows ? outsideFolder : null);
+		await both([aliasNeighbour, neighbour, third], `under ${prefix}: a way that came to pass through a worktree, the kept answer included`);
+		rmSync(join(base, "hop"));
+		symlinkSync(plain, join(base, "hop"));
+		clock += OFFERED_MS;
+		await both(ordinary, `under ${prefix}: the ordinary way again`);
+	}
+	// The Mac's volume file system names a folder by its device and inode, /.vol/<device>/<inode>: realpath gives that
+	// name no path, so nothing reached by it is offered.
+	const data = statSync(standHome, { bigint: true });
+	const byNumber = `/.vol/${data.dev}/${data.ino}`;
+	let numbered = false;
+	try {
+		const found = statSync(byNumber, { bigint: true });
+		numbered = found.dev === data.dev && found.ino === data.ino;
+	} catch {
+		// No /.vol here.
+	}
+	if (numbered) {
+		conversations = { "901": meta(30), "902": meta(200) };
+		cwds = { "901": neighbour, "902": byNumber };
+		clock += OFFERED_MS;
+		await both([neighbour, third], "the data folder by its number under /.vol");
+	} else console.log("skip this Mac names no folder by its number under /.vol, so that name is not tried");
+	// A worktree's folder whose identity cannot be read (a link to itself): no folder used lends, since one could reach it
+	// by a name its identity would have shown; the record whole again, they do.
+	conversations = { "1": meta(30) };
+	cwds = { "1": neighbour };
+	recordDoc = { conversations: { ...valid.conversations, "92": record(join(base, "loop")) } };
+	worktreesCommit(recordDoc);
+	await both([], "a worktree whose identity cannot be read");
+	recordDoc = valid;
+	worktreesCommit(valid);
+	await both([neighbour, third], "the record readable again");
+	step(
+		`pi²'s folders under another absolute name (${tried} of ${prefixes.length} tried here; see any skip above) are told by device and inode: the data folder, a scratch folder, one holding them, a way through a worktree, the kept answer and a phone's project too; the neighbour is offered by either name, and a worktree whose identity cannot be read lets nothing lend`,
+	);
+}
+
+{
+	// A scratch root not there now (#1254): macOS empties /tmp, a link to /private/tmp, so after a restart the scratch
+	// folders are made again only when a command needs one. A folder that will hold them then lends nothing before either,
+	// by its real path or another name macOS gives it, though the scratch root is known by its path through the link; the
+	// folders beside them lend, before, while and after they are there. The same for a data folder not made yet, to the
+	// picker, its kept answer and in a commit. A link in this test's own temporary folder stands for /tmp.
+	const base = join(work, "not-made");
+	const [realTmp, project, neighbour] = ["private/tmp", "private/tmp/project", "neighbour"].map((name) => join(base, name));
+	for (const folder of [realTmp, project, neighbour]) mkdirSync(folder, { recursive: true });
+	const tmp = join(base, "tmp");
+	symlinkSync(realTmp, tmp);
+	const short = join(realTmp, "pi2-0");
+	const beside = join(short, "beside");
+	const scratch = join(tmp, "pi2-0", "scratch-0");
+	// In the neighbour, folders named as those that will hold the scratch root: that does not make it hold one.
+	mkdirSync(join(neighbour, "tmp", "pi2-0"), { recursive: true });
+	const names: ((path: string) => string)[] = [(path) => path];
+	for (const prefix of prefixes) {
+		if (sameFolder(`${prefix}${base}`, base)) names.push((path) => `${prefix}${path}`);
+		else console.log(`skip this Mac gives its folders no second name under ${prefix}, so a scratch root not made yet is not tried by it`);
+	}
+	const judged = (why: string, holders: string[], others: string[]) => {
+		const privates = privateFolders(standHome, [], scratch);
+		for (const name of names) {
+			for (const folder of holders) assert.equal(lent(name(folder), privates), null, `${why}: ${name(folder)} lends nothing`);
+			for (const folder of others) assert.equal(lent(name(folder), privates), realpathSync.native(name(folder)), `${why}: ${name(folder)} lends`);
+		}
+		assert.equal(lent(tmp, privates), null, `${why}: nor the link`);
+		assert.equal(lent(join(tmp, "project"), privates), project, `${why}: a folder beside it, through the link`);
+	};
+	const above = [realTmp, dirname(realTmp), base];
+	judged("neither folder made", above, [project, neighbour]);
+	mkdirSync(beside, { recursive: true });
+	judged("the short private folder made", [short, ...above], [beside, project, neighbour]);
+	mkdirSync(join(scratch, "1"), { recursive: true });
+	judged("the scratch root made", [join(short, "scratch-0", "1"), join(short, "scratch-0"), short, ...above], [beside, project, neighbour]);
+	rmSync(short, { recursive: true });
+	judged("gone again, as after a restart", above, [project, neighbour]);
+	// A link that leads nowhere on the way: where the scratch root would be cannot be told, so nothing lends.
+	symlinkSync(join(base, "nowhere"), short);
+	assert.equal(privateFolders(standHome, [], scratch).untold, true);
+	assert.equal(lent(neighbour, privateFolders(standHome, [], scratch)), null, "a link that leads nowhere on the scratch root's way");
+	rmSync(short);
+	judged("the link gone", above, [project, neighbour]);
+
+	const meta = (updatedAt: number) => ({ title: "", createdAt: 0, updatedAt, access: "read" });
+	const conversations = { "1": meta(40), "2": meta(30), "3": meta(20) };
+	const cwds: Record<string, string> = { "1": realTmp, "2": project, "3": neighbour };
+	const dataFolder = join(tmp, "pi2-data");
+	const stand = {
+		home: dataFolder,
+		agents: () => ({}),
+		library: () => ({ conversations }),
+		context: () => ({}),
+		harness: () => ({
+			snapshot: async (doc: unknown, id: unknown) => (doc === AgentDoc ? { cwd: cwds[String(id)] } : undefined),
+			observeCommits: () => ({ detach() {} }),
+		}),
+	} as unknown as Engine;
+	keepFolders(stand, () => 5_000_000);
+	const tx = {
+		doc: async (definition: unknown, id?: number) =>
+			definition === Projects ? { projects: {} } : definition === Agents ? { agents: {} } : definition === Library ? { conversations } : { cwd: cwds[String(id)] },
+		existingDoc: async () => undefined,
+	} as unknown as Tx;
+	const both = async (why: string) => {
+		assert.deepEqual((await offeredFolders(stand)).map((folder) => folder.path), [project, neighbour], `${why}: what a phone is sent`);
+		assert.deepEqual([...(await offeredIn(tx, dataFolder))], [project, neighbour], `${why}: what is offered in a commit`);
+	};
+	await both("a data folder not made yet");
+	mkdirSync(dataFolder);
+	await both("once it is made, the kept answer included");
+	rmSync(dataFolder, { recursive: true });
+	await both("gone again");
+	step(
+		`a folder that will hold a scratch root or a data folder not there now lends nothing, by its real path or another name (${names.length - 1} of ${prefixes.length} tried here; see any skip above), though that is known through a link as /tmp is; folders beside it lend before, while and after it is there; a way there that cannot be told lets nothing lend`,
+	);
+}
+
+{
+	// files.preview under those names (#1254): the file's real path keeps the name it was reached by, so pi²'s data folder
+	// and scratch folders are told by identity on the file's way. The worktree pi² made for a conversation is its folder
+	// and its sub-chat's by either name, and no other conversation's; an ordinary neighbour, a folder in it named as the data
+	// folder among them, is shown by either name, a link from it to the data folder is a link out, and a file swapped for a
+	// link between the check and the read is refused. The neighbour and the worktree are repositories, so that /.nofollow's dot is no matter.
+	// A name this Mac does not give is skipped, and said so. All in this test's own temporary folders.
+	const base = join(work, "preview-aliases");
+	const neighbour = join(base, "neighbour");
+	mkdirSync(join(neighbour, basename(standHome)), { recursive: true });
+	git(neighbour, "init", "-q", "-b", "main");
+	writeFileSync(join(neighbour, "notes.md"), "a neighbour's notes\n");
+	writeFileSync(join(neighbour, basename(standHome), "notes.md"), "named as the data folder\n");
+	symlinkSync(standHome, join(neighbour, "to-data"));
+	const settings = '{"command":"server --token t0p"}\n';
+	writeFileSync(join(standHome, "settings.json"), settings);
+	mkdirSync(join(standScratch, "7"), { recursive: true });
+	writeFileSync(join(standScratch, "7", "notes.md"), "a scratch file\n");
+	const realScratch = realpathSync(standScratch);
+	const worktree = join(standHome, "worktrees", "repo-6", "branch");
+	mkdirSync(worktree, { recursive: true });
+	// A checkout, as a worktree pi² makes is.
+	git(worktree, "init", "-q", "-b", "main");
+	writeFileSync(join(worktree, "notes.md"), "in its worktree\n");
+	const meta = (extra: Record<string, unknown> = {}) => ({ title: "", createdAt: 0, updatedAt: 0, access: "read", ...extra });
+	let cwd = "";
+	let link = "";
+	const stand = {
+		home: standHome,
+		library: () => ({ conversations: { "1": meta(), "2": meta({ parent: 1 }), "3": meta() } }),
+		context: () => ({}),
+		harness: () => ({
+			snapshot: async (doc: unknown) => (doc === AgentDoc ? { cwd } : { conversations: { "1": { path: worktree } } }),
+			conversation: async () => ({
+				entries: async () => ({ items: [{ id: 1, kind: "message", model: [{ role: "assistant", content: [{ type: "text", text: `[l](<${link}>)` }] }] }] }),
+			}),
+		}),
+	} as unknown as Engine;
+	// Conversation 1 owns the worktree, 2 is its sub-chat, 3 is another.
+	const preview = (folder: string, path: string, id = 3, between?: () => Promise<void>) => {
+		cwd = folder;
+		link = path;
+		return previewFile({ id, path }, stand, between).then((shown) => shown.text, (error: Error) => error.message);
+	};
+	const scratchFile = `${basename(realScratch)}/7/notes.md`;
+	const seen = async (alias: (path: string) => string, name: string) => {
+		assert.equal(await preview(alias(work), "stand-home/settings.json"), IN_PI2, `${name}: the data folder's file, from a folder holding it`);
+		assert.equal(await preview(alias(standHome), "settings.json"), IN_PI2, `${name}: from the data folder`);
+		assert.equal(await preview(alias(dirname(realScratch)), scratchFile), IN_PI2, `${name}: a scratch file, from the folder holding the scratch folders`);
+		assert.equal(await preview(alias(join(realScratch, "7")), "notes.md"), IN_PI2, `${name}: from a scratch folder`);
+		assert.equal(await preview(alias(join(standHome, "worktrees")), "repo-6/branch/notes.md", 1), IN_PI2, `${name}: the folder holding the worktrees`);
+		assert.equal(await preview(alias(worktree), "notes.md", 1), "in its worktree\n", `${name}: its own worktree`);
+		assert.equal(await preview(alias(worktree), "notes.md", 2), "in its worktree\n", `${name}: its sub-chat's`);
+		assert.equal(await preview(alias(worktree), "notes.md", 3), IN_PI2, `${name}: not another conversation's`);
+		assert.equal(await preview(alias(neighbour), "notes.md"), "a neighbour's notes\n", `${name}: the neighbour`);
+		assert.equal(await preview(alias(neighbour), `${basename(standHome)}/notes.md`), "named as the data folder\n", `${name}: a folder named as the data folder`);
+		// Under /.nofollow no link is followed, so the way ends nowhere.
+		const out = await preview(alias(neighbour), "to-data/settings.json");
+		assert.ok(out === OUTSIDE || (name.includes("/.nofollow") && out === MISSING), `${name}: a link to the data folder: ${out}`);
+		const swapped = join(neighbour, "swapped.md");
+		writeFileSync(swapped, "before the swap\n");
+		const swap = async () => {
+			rmSync(swapped);
+			symlinkSync(join(standHome, "settings.json"), swapped);
+		};
+		assert.equal(await preview(alias(neighbour), "swapped.md", 3, swap), CHANGED, `${name}: a file swapped for a link into the data folder`);
+		rmSync(swapped);
+	};
+	await seen((path) => path, "by its ordinary name");
+	let tried = 0;
+	for (const prefix of prefixes) {
+		if (!sameFolder(`${prefix}${base}`, base)) {
+			console.log(`skip this Mac gives its folders no second name under ${prefix}, so files.preview is not tried by it`);
+			continue;
+		}
+		tried++;
+		await seen((path) => `${prefix}${path}`, `under ${prefix}`);
+		const upper = `${prefix}${standHome}`.toUpperCase();
+		if (sameFolder(upper, standHome)) assert.equal(await preview(upper, "settings.json"), IN_PI2, `the data folder in capitals under ${prefix}`);
+		else console.log(`skip names here are told apart by case, so the data folder in capitals under ${prefix} is not tried for files.preview`);
+	}
+	const data = statSync(standHome, { bigint: true });
+	const byNumber = `/.vol/${data.dev}/${data.ino}`;
+	let numbered = false;
+	try {
+		const found = statSync(byNumber, { bigint: true });
+		numbered = found.dev === data.dev && found.ino === data.ino;
+	} catch {
+		// No /.vol here.
+	}
+	if (numbered) assert.notEqual(await preview(byNumber, "settings.json"), settings, "the data folder by its number under /.vol");
+	else console.log("skip this Mac names no folder by its number under /.vol, so files.preview is not tried by it");
+	step(
+		`files.preview under another absolute name (${tried} of ${prefixes.length} tried here; see any skip above): pi²'s data and scratch files are refused by identity from any folder; a conversation's own worktree is its folder and its sub-chat's, no other's; a neighbour is shown, a link from it is a link out, and a swap for a link is refused`,
+	);
+}
+
+{
+	// pi²'s folders whose identity cannot be read (#1254), made so only in this block's own folders, by a link to itself or
+	// a name longer than the system takes, never by a permission: no folder is offered, the kept answer included, and no
+	// file is shown but in a conversation's own worktree. The engine's data folder is a link here, so that it can loop.
+	const base = join(work, "unreadable");
+	const neighbour = join(base, "neighbour");
+	const dataFolder = join(base, "data");
+	const homeLink = join(base, "home");
+	const worktree = join(dataFolder, "worktrees", "repo-7", "branch");
+	const other = join(dataFolder, "worktrees", "repo-8", "branch");
+	for (const folder of [neighbour, worktree, dirname(other)]) mkdirSync(folder, { recursive: true });
+	for (const folder of [neighbour, worktree]) git(folder, "init", "-q", "-b", "main");
+	writeFileSync(join(neighbour, "notes.md"), "a neighbour's notes\n");
+	writeFileSync(join(worktree, "notes.md"), "in its worktree\n");
+	symlinkSync(dataFolder, homeLink);
+	const made = (path: string) => ({ path, branch: "branch", repo: base, origin: base, base: null, baseCommit: "0", createdAt: 0 });
+	// Conversation 1 works in the neighbour; pi² made `worktree` for conversation 2, and `other` for one since deleted.
+	const record = { conversations: { "2": made(worktree), "3": made(other) } };
+	const cwds: Record<string, string> = { "1": neighbour, "2": worktree };
+	const meta = (updatedAt: number) => ({ title: "", createdAt: 0, updatedAt, access: "read" });
+	const standFor = (dataHome: string) =>
+		({
+			home: dataHome,
+			agents: () => ({}),
+			library: () => ({ conversations: { "1": meta(30), "2": meta(20) } }),
+			context: () => ({}),
+			harness: () => ({
+				snapshot: async (doc: unknown, id: unknown) => (doc === AgentDoc ? { cwd: cwds[String(id)] } : record),
+				observeCommits: () => ({ detach() {} }),
+				conversation: async () => ({
+					entries: async () => ({ items: [{ id: 1, kind: "message", model: [{ role: "assistant", content: [{ type: "text", text: "[n](notes.md)" }] }] }] }),
+				}),
+			}),
+		}) as unknown as Engine;
+	const offered = async (engine: Engine) => (await offeredFolders(engine)).map((folder) => folder.path);
+	const preview = (engine: Engine, id: number) => previewFile({ id, path: "notes.md" }, engine).then((shown) => shown.text, (error: Error) => error.message);
+	const stand = standFor(homeLink);
+	let clock = 9_000_000;
+	keepFolders(stand, () => clock);
+	const readable = async (why: string) => {
+		assert.deepEqual(await offered(stand), [neighbour], `${why}: the neighbour is offered`);
+		assert.equal(await preview(stand, 1), "a neighbour's notes\n", `${why}: the neighbour's file is shown`);
+		assert.equal(await preview(stand, 2), "in its worktree\n", `${why}: its own worktree's file is shown`);
+	};
+	await readable("all readable");
+	// Within the kept answer's life, with nothing it was made of changed: a worktree the record names loops.
+	symlinkSync(other, other);
+	assert.deepEqual(await offered(stand), [], "a recorded worktree that cannot be read: not even the kept answer");
+	rmSync(other);
+	clock += OFFERED_MS;
+	await readable("the recorded worktree gone");
+	// The data folder, by the name the engine has, loops: nothing offered, the kept answer included, and nothing shown.
+	rmSync(homeLink);
+	symlinkSync(homeLink, homeLink);
+	assert.deepEqual(await offered(stand), [], "a data folder that cannot be read: not even the kept answer");
+	assert.equal(await preview(stand, 1), IN_PI2, "a data folder that cannot be read: not the neighbour's file");
+	assert.equal(await preview(stand, 2), IN_PI2, "nor the worktree's, which cannot be told to be in it");
+	rmSync(homeLink);
+	symlinkSync(dataFolder, homeLink);
+	clock += OFFERED_MS;
+	await readable("the data folder readable again");
+	// A data folder whose name is longer than the system takes (ENAMETOOLONG).
+	const tooLong = standFor(join(base, "n".repeat(300)));
+	assert.deepEqual(await offered(tooLong), [], "a data folder whose name is too long");
+	assert.equal(await preview(tooLong, 1), IN_PI2, "a data folder whose name is too long: not the neighbour's file");
+	step(
+		"pi²'s folders whose identity cannot be read (a loop of links, a name too long): no folder offered, the kept answer included, and no file shown, the neighbour's nor a worktree's; readable again, both are",
+	);
 }
 
 {
@@ -479,6 +1081,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 			: definition === Agents ? { agents: {} }
 			: definition === Library ? { conversations: { ...conversations } }
 			: { cwd: id === 1 ? folder : null },
+		existingDoc: async () => undefined,
 	} as unknown as Tx;
 	// The first check passes, as it did when the folder was offered; the one in the commit is this file's own.
 	wireOfferedFolder(async (value) => value as string, NOT_OFFERED);
